@@ -1,28 +1,53 @@
 //! No librime or user dictionary is loaded in a target application's process.
 use clay_rime_client::{RimeClient, Snapshot};
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+/// After a failed connect, keys fail fast for this long instead of blocking the
+/// application's UI thread on another launch/connect attempt for every key.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
+const XK_RETURN: u32 = 0xff0d;
 
 pub(super) struct Engine {
     host: PathBuf,
     client: Option<RimeClient>,
     needs_reset: bool,
+    last_connect_failure: Option<Instant>,
+    connect_failed: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct EngineOutput {
     pub preedit: String,
     pub candidates: Vec<String>,
     pub highlighted: usize,
     pub commit: String,
+    pub has_prev_page: bool,
+    pub has_next_page: bool,
 }
 
 fn output(snapshot: Snapshot) -> EngineOutput {
+    let has_candidates = !snapshot.candidates.is_empty();
     EngineOutput {
         preedit: snapshot.preedit,
         candidates: snapshot.candidates.into_iter().map(|c| c.text).collect(),
         highlighted: snapshot.highlighted,
         commit: snapshot.commit,
+        has_prev_page: has_candidates && snapshot.page_no > 0,
+        has_next_page: has_candidates && !snapshot.is_last_page,
     }
+}
+
+/// The letters a user typed, recovered from a Rime preedit such as
+/// `你好shi jie` (confirmed segment + syllables with auto delimiters).
+/// Only a fallback: the authoritative path is Rime's own commit_raw_input.
+pub(super) fn raw_from_preedit(preedit: &str) -> String {
+    preedit
+        .chars()
+        .filter(|c| *c != ' ' && *c != '\'')
+        .collect()
 }
 
 impl Engine {
@@ -60,6 +85,8 @@ impl Engine {
             host,
             client: None,
             needs_reset: false,
+            last_connect_failure: None,
+            connect_failed: false,
         })
     }
 
@@ -68,9 +95,16 @@ impl Engine {
         operation: impl FnOnce(&mut RimeClient) -> Result<Snapshot, String>,
     ) -> Result<Snapshot, String> {
         if self.needs_reset {
-            return Err("拼音会话已中断，草稿已保留；请按 Esc 取消后重试".into());
+            return Err("拼音会话已中断：Enter 按字母上屏，Esc 取消后重试".into());
         }
         if self.client.is_none() {
+            if self
+                .last_connect_failure
+                .is_some_and(|failed| failed.elapsed() < RECONNECT_BACKOFF)
+            {
+                self.connect_failed = true;
+                return Err("拼音服务未就绪；稍后重试，或 Shift 切到英文".into());
+            }
             let started = Instant::now();
             match RimeClient::connect(&self.host) {
                 Ok(client) => {
@@ -83,9 +117,12 @@ impl Engine {
                         ),
                     );
                     self.client = Some(client);
+                    self.last_connect_failure = None;
                 }
                 Err(error) => {
                     self.needs_reset = true;
+                    self.connect_failed = true;
+                    self.last_connect_failure = Some(Instant::now());
                     super::diagnostics::event("rime_connect_failed", &error);
                     return Err(format!(
                         "拼音服务未就绪：{error}；Esc取消后重试，或 Shift 英文输入"
@@ -93,6 +130,7 @@ impl Engine {
                 }
             }
         }
+        self.connect_failed = false;
         let started = Instant::now();
         let result = operation(self.client.as_mut().ok_or("拼音连接缺失")?);
         if started.elapsed().as_millis() > 32 {
@@ -119,16 +157,41 @@ impl Engine {
         let snapshot = self.request(|client| client.process_key(key as i32, mask as i32))?;
         let handled = snapshot.handled;
         let mut value = output(snapshot);
-        if !handled
-            && value.commit.is_empty()
-            && value.preedit.is_empty()
-            && (32..=126).contains(&key)
-        {
+        // A printable key Rime rejects (e.g. Shift+letter or a digit beyond the
+        // page while composing) commits the composition first and must then be
+        // output itself; the TIP already ate it, so dropping it loses input.
+        if !handled && value.preedit.is_empty() && (32..=126).contains(&key) {
             if let Some(character) = char::from_u32(key) {
                 value.commit.push(character);
             }
         }
         Ok(value)
+    }
+
+    /// First key of a new composition. Nothing has been composed yet, so a broken
+    /// session cannot hold user input: drop it and feed this key exactly once to a
+    /// fresh session instead of making the user press Esc first. A failed
+    /// *connect* is not retried here (backoff applies), so a missing host never
+    /// blocks every keystroke.
+    pub fn key_fresh(&mut self, key: u32, mask: u32) -> Result<EngineOutput, String> {
+        if self.needs_reset {
+            self.clear();
+        }
+        match self.key(key, mask) {
+            Err(_) if !self.connect_failed => {
+                super::diagnostics::event("rime_session_recovered", "");
+                self.clear();
+                self.key(key, mask)
+            }
+            result => result,
+        }
+    }
+
+    /// Output what the user typed as letters (librime express_editor binds Return
+    /// to commit_raw_input): confirmed segments keep their Chinese text and
+    /// unconverted pinyin is committed exactly as typed, e.g. `nihao`.
+    pub fn commit_raw(&mut self) -> Result<EngineOutput, String> {
+        self.key(XK_RETURN, 0)
     }
 
     pub fn confirm_all(&mut self) -> Result<EngineOutput, String> {
@@ -191,10 +254,32 @@ mod tests {
             host: PathBuf::from("must-not-launch.exe"),
             client: None,
             needs_reset: true,
+            last_connect_failure: None,
+            connect_failed: false,
         };
         assert!(engine.key('n' as u32, 0).unwrap_err().contains("Esc"));
         engine.clear();
         assert!(!engine.needs_reset());
         assert!(engine.client.is_none());
+    }
+    #[test]
+    fn failed_connect_backs_off_instead_of_blocking_every_key() {
+        let mut engine = Engine {
+            host: PathBuf::from("must-not-launch.exe"),
+            client: None,
+            needs_reset: false,
+            last_connect_failure: Some(Instant::now()),
+            connect_failed: false,
+        };
+        let started = Instant::now();
+        assert!(engine.key_fresh('n' as u32, 0).is_err());
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(engine.connect_failed);
+    }
+    #[test]
+    fn raw_letters_drop_only_rime_syllable_delimiters() {
+        assert_eq!(raw_from_preedit("ni hao"), "nihao");
+        assert_eq!(raw_from_preedit("你好shi jie"), "你好shijie");
+        assert_eq!(raw_from_preedit("xi'an"), "xian");
     }
 }

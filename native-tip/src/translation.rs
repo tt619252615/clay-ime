@@ -1,18 +1,49 @@
-use std::{path::PathBuf, sync::mpsc};
+use std::{
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_PIN,
 };
 
+/// Ollama keeps a model loaded for `keep_alive` (5 min); do not re-warm sooner.
+const WARM_INTERVAL: Duration = Duration::from_secs(240);
+
 pub struct TranslationWorker {
     pending: Option<(u64, clay_translation_client::TranslationJob)>,
+    warmed: Option<Instant>,
 }
 
 impl TranslationWorker {
     pub fn new() -> Self {
-        Self { pending: None }
+        Self {
+            pending: None,
+            warmed: None,
+        }
+    }
+    /// Fire-and-forget model load. Sends no user text; failures are ignored
+    /// here and reported by the real translation request instead.
+    pub fn warm_up(&mut self) {
+        if self.warmed.is_some_and(|at| at.elapsed() < WARM_INTERVAL) {
+            return;
+        }
+        if let Ok(worker) = Self::worker_path() {
+            self.warmed = Some(Instant::now());
+            clay_translation_client::warm_up(worker);
+        }
     }
     pub fn start(&mut self, generation: u64, text: String) -> Result<(), String> {
+        let worker = Self::worker_path()?;
+        self.warmed = Some(Instant::now());
+        self.pending = Some((
+            generation,
+            clay_translation_client::start(worker, generation, text),
+        ));
+        Ok(())
+    }
+    fn worker_path() -> Result<PathBuf, String> {
         // Address identifies THIS module, not the foreground application exe.
         let mut module = std::ptr::null_mut();
         // A worker may outlive a COM object or profile activation. Pin this DLL
@@ -41,11 +72,7 @@ impl TranslationWorker {
         if !worker.is_file() {
             return Err("缺少 clay-translate.exe，请重新安装完整输入法包".into());
         }
-        self.pending = Some((
-            generation,
-            clay_translation_client::start(worker, generation, text),
-        ));
-        Ok(())
+        Ok(worker)
     }
     pub fn poll(&mut self) -> Option<(u64, Result<String, String>)> {
         let (generation, receiver) = self.pending.as_ref()?;
