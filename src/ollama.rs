@@ -135,6 +135,23 @@ fn parse_translation(value: Value) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
+/// Load `model` into memory without generating (Ollama: empty prompt).
+pub fn warm_up(endpoint: &str, model: &str) -> Result<(), String> {
+    if model.trim().is_empty() {
+        return Err("请先选择本机模型".into());
+    }
+    let url = base_url(endpoint)?;
+    let response = client(&url, Duration::from_secs(120))?
+        .post(
+            url.join("api/generate")
+                .map_err(|_| "地址错误".to_owned())?,
+        )
+        .json(&json!({"model": model, "keep_alive": "5m"}))
+        .send()
+        .map_err(connection_error)?;
+    read_json(response).map(|_| ())
+}
+
 pub fn translate(endpoint: &str, model: &str, text: &str) -> Result<String, String> {
     if model.trim().is_empty() {
         return Err("请先选择本机模型".into());
