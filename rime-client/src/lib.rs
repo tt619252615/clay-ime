@@ -60,7 +60,12 @@ pub struct ConnectOptions {
     pub host_exe: PathBuf,
     pub pipe_suffix: String,
     pub connect_timeout: Duration,
+    /// Per-key deadline. A timeout invalidates the session (no replay), so this
+    /// must cover ordinary scheduling hiccups, not only the fast path.
     pub request_timeout: Duration,
+    /// Deadline for creating the per-connection Rime session. The first session
+    /// in a freshly started host loads dictionaries and is much slower than a key.
+    pub open_timeout: Duration,
     pub launch_if_missing: bool,
 }
 impl ConnectOptions {
@@ -69,7 +74,8 @@ impl ConnectOptions {
             host_exe: host_exe.into(),
             pipe_suffix: "main".into(),
             connect_timeout: Duration::from_millis(1500),
-            request_timeout: Duration::from_millis(120),
+            request_timeout: Duration::from_millis(400),
+            open_timeout: Duration::from_millis(3000),
             launch_if_missing: true,
         }
     }
@@ -147,9 +153,10 @@ impl RimeClient {
             next_id: 0,
             session: 0,
             epoch: String::new(),
-            timeout: options.request_timeout,
+            timeout: options.request_timeout.max(options.open_timeout),
         };
         client.exchange(Operation::Open)?;
+        client.timeout = options.request_timeout;
         Ok(client)
     }
     fn exchange(&mut self, operation: Operation) -> Result<Snapshot, String> {

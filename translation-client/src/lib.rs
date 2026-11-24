@@ -178,6 +178,37 @@ impl Drop for TranslationJob {
     }
 }
 
+/// Ask the worker to load the model without translating anything. Detached:
+/// the caller never waits, and the child is killed if it outlives the deadline.
+pub fn warm_up(worker: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("clay-translate-warmup".into())
+        .spawn(move || {
+            let mut command = Command::new(worker);
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            command.creation_flags(0x08000000);
+            let Ok(mut child) = command.spawn() else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(br#"{"version":1,"id":0,"text":"","warmup":true}"#);
+            }
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < deadline {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+}
+
 pub fn start(worker: PathBuf, id: u64, text: String) -> TranslationJob {
     let (tx, rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));

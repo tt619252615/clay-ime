@@ -175,9 +175,13 @@ struct State {
     preedit: String,
     candidates: Vec<String>,
     highlighted: usize,
+    has_prev_page: bool,
+    has_next_page: bool,
     busy: bool,
     active: bool,
+    /// TIMERS key: the message window address, or the id of a fallback thread timer.
     timer: usize,
+    message_window: windows_sys::Win32::Foundation::HWND,
     worker: TranslationWorker,
     ui: CandidateUi,
     engine: Option<Engine>,
@@ -207,9 +211,12 @@ impl State {
             preedit: String::new(),
             candidates: vec![],
             highlighted: 0,
+            has_prev_page: false,
+            has_next_page: false,
             busy: false,
             active: false,
             timer: 0,
+            message_window: std::ptr::null_mut(),
             worker: TranslationWorker::new(),
             ui: CandidateUi::new(),
             engine: None,
@@ -242,10 +249,20 @@ impl State {
         self.preedit.clear();
         self.candidates.clear();
         self.highlighted = 0;
+        self.has_prev_page = false;
+        self.has_next_page = false;
         self.ui.hide();
         if let Some(engine) = self.engine.as_mut() {
             engine.clear();
         }
+    }
+    fn apply(&mut self, out: rime_bridge::EngineOutput) {
+        self.sentence.push_str(&out.commit);
+        self.preedit = out.preedit;
+        self.highlighted = out.highlighted;
+        self.candidates = out.candidates;
+        self.has_prev_page = out.has_prev_page;
+        self.has_next_page = out.has_next_page;
     }
     fn render(&mut self) {
         self.ui.set_input_mode(self.mode.ui());
@@ -254,20 +271,68 @@ impl State {
             self.ui.hide();
         } else {
             self.ui.set_highlighted(self.highlighted);
+            self.ui.set_paging(self.has_prev_page, self.has_next_page);
+            self.ui
+                .set_raw_preview(&rime_bridge::raw_from_preedit(&self.preedit));
             self.ui.show(&draft, &self.candidates, &self.status);
         }
     }
 }
 thread_local! { static TIMERS: RefCell<HashMap<usize,Weak<RefCell<State>>>> = RefCell::new(HashMap::new()); }
+/// TIP-owned message-only window. Its WM_TIMER is addressed to a real HWND, so
+/// it is dispatched by every ordinary message loop; a NULL-hwnd thread timer is
+/// dropped by loops that filter thread messages, which would leave translation
+/// results undelivered while Chinese/English input (no timer needed) still work.
+fn create_message_window() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::{System::LibraryLoader::*, UI::WindowsAndMessaging::*};
+    static CLASS: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let class: Vec<u16> = "ClayTipMessageWindow\0".encode_utf16().collect();
+    unsafe {
+        let mut module = std::ptr::null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            create_message_window as *const () as *const u16,
+            &mut module,
+        ) == 0
+        {
+            return std::ptr::null_mut();
+        }
+        if *CLASS.get_or_init(|| {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = module;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc)
+        }) == 0
+        {
+            return std::ptr::null_mut();
+        }
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            module,
+            std::ptr::null(),
+        )
+    }
+}
 unsafe extern "system" fn timer_proc(
-    _hwnd: windows_sys::Win32::Foundation::HWND,
+    hwnd: windows_sys::Win32::Foundation::HWND,
     _msg: u32,
     id: usize,
     _time: u32,
 ) {
     // Callback never unwinds into the host application's message loop.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let state = TIMERS.with(|timers| timers.borrow().get(&id).and_then(Weak::upgrade));
+        let key = if hwnd.is_null() { id } else { hwnd as usize };
+        let state = TIMERS.with(|timers| timers.borrow().get(&key).and_then(Weak::upgrade));
         let Some(state) = state else {
             return;
         };
@@ -298,12 +363,15 @@ unsafe extern "system" fn timer_proc(
                         }
                     }
                     Ok(_) => {
+                        diagnostics::event("translation_empty", "");
                         s.busy = false;
                         s.status = "模型未返回英文；可重试或 Esc 取消".into();
                         s.render();
                         None
                     }
                     Err(error) => {
+                        // Error strings are fixed messages from this project, never draft text.
+                        diagnostics::event("translation_failed", &error);
                         s.busy = false;
                         s.status = format!("{} · Ctrl+Enter 重试", error);
                         s.render();
@@ -434,8 +502,20 @@ enum EditKind {
     Update,
     Translate,
     Finish,
+    /// Final commit of the draft as shown (Chinese and/or raw letters), no model.
     CommitChinese,
     Cancel,
+}
+impl EditKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Translate => "translate",
+            Self::Finish => "finish",
+            Self::CommitChinese => "commit",
+            Self::Cancel => "cancel",
+        }
+    }
 }
 fn confirms_as(mode: Mode, ctrl: bool) -> EditKind {
     if mode == Mode::Translate && ctrl {
@@ -478,17 +558,28 @@ fn capture_key(
         return (mode == Mode::Translate && ctrl && !alt && key == 13)
             || (!ctrl && !alt && !matches!(key, 16 | 17 | 18 | 91 | 92 | 160 | 161));
     }
-    if alt || win || (ctrl && key != 13) {
+    if alt || win {
         return false;
     }
-    if ctrl && key == 13 {
-        return mode == Mode::Translate && has_draft;
+    if ctrl {
+        // Ctrl+Enter translates the draft being composed (temporary translation
+        // mode, or a one-shot translation of the current Chinese composition).
+        // Every other Ctrl chord belongs to the application.
+        return key == 13 && has_draft;
     }
-    if mode == Mode::Translate && matches!(key, 13 | 27) {
-        return true;
+    let punctuation = matches!(key, 186..=192 | 219..=222) || (shift && (48..=57).contains(&key));
+    if !has_draft {
+        // Letters start a composition and Chinese mode emits Chinese punctuation
+        // (，。！？). Enter, Space, Backspace, digits and navigation stay the
+        // application's. Esc leaves an empty temporary translation mode.
+        return (65..=90).contains(&key) || punctuation || (mode == Mode::Translate && key == 27);
     }
     (65..=90).contains(&key)
-        || (has_draft && matches!(key,8|13|27|32|33|34|37|38|39|40|48..=57|186..=192|219..=222))
+        || punctuation
+        || matches!(
+            key,
+            8 | 13 | 27 | 32 | 33 | 34 | 37 | 38 | 39 | 40 | 46 | 48..=57
+        )
 }
 fn flash_normal_hint(state: &Rc<RefCell<State>>, target: Option<NormalMode>) {
     if let Some(target) = target {
@@ -530,24 +621,19 @@ fn switch_normal_mode(
             s.ui.flash_input_mode_hint(target.mode().ui());
             return Ok(());
         }
-        // Do not enable English pass-through before the owned Chinese draft has
-        // actually been committed. Failed edit sessions leave the draft editable.
+        // Do not enable English pass-through before the owned draft has actually
+        // been committed. Like Microsoft Pinyin/Sogou, switching modes while
+        // composing outputs what was typed: confirmed Chinese stays Chinese and
+        // unconverted pinyin is committed as the letters typed (nihao -> nihao).
         if s.mode == Mode::English {
             s.mode = Mode::Chinese;
         }
-        let confirmed = confirm_all_candidates(&mut s);
-        let kind = if confirmed {
-            EditKind::CommitChinese
-        } else {
-            EditKind::Update
-        };
-        s.busy = confirmed;
-        if confirmed {
-            s.status = "正在提交中文并切换输入模式".into();
-        }
+        commit_raw_input(&mut s);
+        s.busy = true;
+        s.status.clear();
         let text = s.draft();
         s.render();
-        (text, kind)
+        (text, EditKind::CommitChinese)
     };
     request_edit(state, context, draft, kind)
 }
@@ -852,26 +938,35 @@ impl EditSession_Impl {
             } else {
                 None
             };
-            if self.kind == EditKind::CommitChinese
-                && selection_moved
-                && !forbidden
-                && !self.text.is_empty()
-            {
-                // A mode switch must preserve its draft even when the caret moved
-                // before this asynchronous commit. Modify only our owned range,
-                // and do not move the user's new selection back to that range.
-                range.SetText(ec, 0, &self.text.encode_utf16().collect::<Vec<_>>())?;
+            if selection_moved && !forbidden {
+                // The caret/selection moved away from our composition (mouse click,
+                // app shortcut, ...). Never delete the user's work: finalize the
+                // owned range in place and leave their new caret where it is.
+                // Pinyin that was not converted yet is kept as the letters typed;
+                // a pending translation is abandoned and the Chinese draft kept.
+                diagnostics::event("composition_selection_changed", self.kind.name());
+                let text = if self.kind == EditKind::Update {
+                    self.state
+                        .try_borrow()
+                        .map(|s| {
+                            format!(
+                                "{}{}",
+                                s.sentence,
+                                rime_bridge::raw_from_preedit(&s.preedit)
+                            )
+                        })
+                        .unwrap_or_else(|_| self.text.clone())
+                } else {
+                    self.text.clone()
+                };
+                range.SetText(ec, 0, &text.encode_utf16().collect::<Vec<_>>())?;
                 let _ = display_attributes::clear(&self.context, ec, &range);
                 composition.EndComposition(ec)?;
                 clear_owned(&self.state, &composition);
                 flash_normal_hint(&self.state, mode_hint);
                 return Ok(());
             }
-            if self.kind == EditKind::Cancel || selection_moved || forbidden || self.text.is_empty()
-            {
-                if selection_moved {
-                    diagnostics::event("composition_selection_changed", "");
-                }
+            if self.kind == EditKind::Cancel || forbidden || self.text.is_empty() {
                 let _ = display_attributes::clear(&self.context, ec, &range);
                 range.SetText(ec, 0, &[])?;
                 composition.EndComposition(ec)?;
@@ -910,7 +1005,7 @@ impl EditSession_Impl {
                 let mut clipped = BOOL::default();
                 if view.GetTextExt(ec, &range, &mut rect, &mut clipped).is_ok() {
                     if let Ok(mut s) = self.state.try_borrow_mut() {
-                        s.ui.set_anchor(rect.left, rect.bottom + 8);
+                        s.ui.set_anchor(rect.left, rect.top, rect.bottom);
                     }
                 }
             }
@@ -950,9 +1045,10 @@ impl EditSession_Impl {
                         Ok(()) => {
                             diagnostics::event("translation_start", "");
                             s.busy = true;
-                            s.status = "正在本机翻译 · Esc 取消".into();
+                            s.status = "正在本机翻译 · Esc 停止".into();
                         }
                         Err(error) => {
+                            diagnostics::event("translation_start_failed", &error);
                             s.busy = false;
                             s.status = error;
                         }
@@ -1065,7 +1161,7 @@ impl ITfTextInputProcessor_Impl for ClayTip_Impl {
     }
     fn Deactivate(&self) -> Result<()> {
         cancel_composition(&self.state);
-        let (keys, source, tid, timer, preserved) = {
+        let (keys, source, tid, timer, window, preserved) = {
             let Ok(mut s) = self.state.try_borrow_mut() else {
                 return Err(TF_E_LOCKED.into());
             };
@@ -1079,8 +1175,10 @@ impl ITfTextInputProcessor_Impl for ClayTip_Impl {
                 s.source.take(),
                 s.client_id,
                 s.timer,
+                s.message_window,
                 s.preserved_normal,
             );
+            s.message_window = std::ptr::null_mut();
             s.manager = None;
             s.timer = 0;
             s.engine = None;
@@ -1090,10 +1188,17 @@ impl ITfTextInputProcessor_Impl for ClayTip_Impl {
             s.preserved_normal = false;
             out
         };
-        if timer != 0 {
+        if !window.is_null() {
+            unsafe {
+                KillTimer(window, 1);
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+            }
+        } else if timer != 0 {
             unsafe {
                 KillTimer(std::ptr::null_mut(), timer);
             }
+        }
+        if timer != 0 {
             TIMERS.with(|t| {
                 t.borrow_mut().remove(&timer);
             });
@@ -1215,7 +1320,19 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
                 s.status = error
             }
         }
-        s.timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 60, Some(timer_proc)) };
+        let window = create_message_window();
+        if !window.is_null() && unsafe { SetTimer(window, 1, 60, Some(timer_proc)) } != 0 {
+            s.message_window = window;
+            s.timer = window as usize;
+        } else {
+            if !window.is_null() {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+                }
+            }
+            diagnostics::event("message_window_unavailable", "");
+            s.timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 60, Some(timer_proc)) };
+        }
         if s.timer != 0 {
             TIMERS.with(|t| {
                 t.borrow_mut().insert(s.timer, Rc::downgrade(&self.state));
@@ -1233,28 +1350,28 @@ fn modifiers() -> (bool, bool, bool) {
         )
     }
 }
-fn confirm_candidate(s: &mut State) -> bool {
-    if !s.preedit.is_empty() {
-        if let Some(engine) = s.engine.as_mut() {
-            match engine.key(32, 0) {
-                Ok(out) => {
-                    s.sentence.push_str(&out.commit);
-                    s.preedit = out.preedit;
-                    s.highlighted = out.highlighted;
-                    s.candidates = out.candidates;
-                }
-                Err(error) => {
-                    s.status = error;
-                    return false;
-                }
-            }
-        }
+/// Enter / mode switch: output what the user typed. Confirmed Chinese segments
+/// stay Chinese and unconverted pinyin is output as the letters typed. Never
+/// fails: if Rime is unavailable the visible letters are used and the session is
+/// reset, so the user's input is not lost.
+fn commit_raw_input(s: &mut State) {
+    if s.preedit.is_empty() {
+        return;
+    }
+    match s.engine.as_mut().map(Engine::commit_raw) {
+        Some(Ok(out)) => s.apply(out),
+        Some(Err(error)) => diagnostics::event("rime_commit_raw_failed", &error),
+        None => (),
     }
     if !s.preedit.is_empty() {
-        s.status = "请先用空格确认拼音候选".into();
-        false
-    } else {
-        true
+        let raw = rime_bridge::raw_from_preedit(&s.preedit);
+        s.sentence.push_str(&raw);
+        s.preedit.clear();
+        s.candidates.clear();
+        s.highlighted = 0;
+        if let Some(engine) = s.engine.as_mut() {
+            engine.clear();
+        }
     }
 }
 fn confirm_all_candidates(s: &mut State) -> bool {
@@ -1266,12 +1383,7 @@ fn confirm_all_candidates(s: &mut State) -> bool {
         return false;
     };
     match engine.confirm_all() {
-        Ok(output) => {
-            s.sentence.push_str(&output.commit);
-            s.preedit = output.preedit;
-            s.highlighted = output.highlighted;
-            s.candidates = output.candidates;
-        }
+        Ok(output) => s.apply(output),
         Err(error) => {
             s.status = error;
             return false;
@@ -1280,7 +1392,7 @@ fn confirm_all_candidates(s: &mut State) -> bool {
     if s.preedit.is_empty() {
         true
     } else {
-        s.status = "请先确认剩余中文候选，再切换输入模式".into();
+        s.status = "还有拼音未转换；请先空格选词".into();
         false
     }
 }
@@ -1450,6 +1562,19 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             return Ok(true.into());
         }
         if w.0 == 27 {
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.busy && s.mode == Mode::Translate && s.composition.is_some() {
+                    // First Esc only stops the model and returns to editing the
+                    // Chinese draft; a second Esc cancels the composition.
+                    s.worker.cancel();
+                    s.generation = s.generation.wrapping_add(1);
+                    s.busy = false;
+                    s.status = "已停止翻译 · Ctrl+Enter 重试 · Enter 中文上屏 · Esc 取消".into();
+                    s.render();
+                    diagnostics::event("translation_stopped", "");
+                    return Ok(true.into());
+                }
+            }
             cancel_composition(&self.state);
             return Ok(true.into());
         }
@@ -1482,12 +1607,15 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 return Ok(true.into());
             }
             s.worker.cancel();
+            // Load the local model while the user is still typing, so the first
+            // Ctrl+Enter does not also pay the model load time. Explicit mode only.
+            s.worker.warm_up();
             s.generation = s.generation.wrapping_add(1);
             s.busy = false;
             s.mode = Mode::Translate;
             s.pending_mode_hint = None;
             s.context = Some(ctx.clone());
-            s.status = "翻译输入 · Ctrl+Enter 译成英文 · Enter 仅中文".into();
+            s.status.clear();
             if s.draft().is_empty() {
                 s.ui.flash_input_mode_hint(InputMode::Translate);
                 return Ok(true.into());
@@ -1510,29 +1638,39 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             }
         }
         s.context = Some(ctx.clone());
-        if w.0 == 13 && (ctrl || !s.draft().is_empty() || s.mode == Mode::Translate) {
-            // Plain Enter ALWAYS commits Chinese. Only explicit translation-mode
-            // Ctrl+Enter can create a model request.
-            if !confirm_candidate(&mut s) {
-                s.render();
-                return Ok(true.into());
+        if w.0 == 13 {
+            if s.draft().is_empty() {
+                // Nothing composed (e.g. empty translation mode): Enter is the app's.
+                return Ok(false.into());
+            }
+            let translate = ctrl;
+            if translate {
+                // Ctrl+Enter translates the whole draft. In normal Chinese mode this
+                // is a one-shot translation of the pinyin being composed; the
+                // normal mode is restored after the English is committed.
+                s.mode = Mode::Translate;
+                if !confirm_all_candidates(&mut s) {
+                    s.render();
+                    return Ok(true.into());
+                }
+            } else {
+                // Plain Enter never calls the model. It outputs what was typed:
+                // confirmed Chinese stays, unconverted pinyin as letters (nihao).
+                commit_raw_input(&mut s);
             }
             if s.sentence.is_empty() {
-                s.mode = s.normal_mode.mode();
-                let mode = s.mode.ui();
-                s.ui.set_input_mode(mode);
-                s.ui.hide();
+                drop(s);
+                cancel_composition(&self.state);
                 return Ok(true.into());
             }
             s.generation = s.generation.wrapping_add(1);
-            let kind = confirms_as(s.mode, ctrl);
+            let kind = confirms_as(s.mode, translate);
             s.busy = true;
             s.status = if kind == EditKind::Translate {
-                "正在确认中文草稿 · Esc 取消"
+                "正在确认中文草稿 · Esc 停止".into()
             } else {
-                "正在提交中文"
-            }
-            .into();
+                String::new()
+            };
             let draft = s.draft();
             s.render();
             drop(s);
@@ -1546,21 +1684,28 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 return Ok(false.into());
             };
             let mask = if shift { 1 } else { 0 };
-            let output = s.engine.as_mut().unwrap().key(key, mask);
+            let fresh = s.draft().is_empty();
+            let engine = s.engine.as_mut().unwrap();
+            let output = if fresh {
+                engine.key_fresh(key, mask)
+            } else {
+                engine.key(key, mask)
+            };
             match output {
-                Ok(out) => {
-                    s.sentence.push_str(&out.commit);
-                    s.preedit = out.preedit;
-                    s.highlighted = out.highlighted;
-                    s.candidates = out.candidates;
-                }
+                Ok(out) => s.apply(out),
                 Err(e) => {
-                    s.status = e;
+                    diagnostics::event("rime_key_failed", &e);
                     if s.draft().is_empty() {
+                        // key_fresh already retried once on a fresh session; this is
+                        // a host that is not running. Later keys retry by themselves.
+                        s.status = e;
                         let mode = s.mode.ui();
                         s.ui.set_input_mode(mode);
-                        s.ui.flash_error("拼音服务未就绪", "Esc 取消重试 · Shift 英文直输");
+                        s.ui.flash_error("拼音服务未就绪", "稍后自动重试 · Shift 切到英文");
                     } else {
+                        // Mid-composition the key may or may not have reached Rime,
+                        // so it is never replayed. Enter still outputs the letters.
+                        s.status = "拼音服务中断 · Enter 按字母上屏 · Esc 取消".into();
                         s.render();
                     }
                     return Ok(true.into());
@@ -1568,12 +1713,8 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             }
         }
         s.generation = s.generation.wrapping_add(1);
-        s.status = if s.mode == Mode::Translate {
-            "空格选词 · Ctrl+Enter 翻译 · Enter 中文"
-        } else {
-            "空格选词 · Enter 中文 · Ctrl+Alt+E 翻译输入"
-        }
-        .into();
+        // Normal composing: the candidate bar shows mode-specific key hints.
+        s.status.clear();
         let kind = if s.mode == Mode::Chinese && !s.sentence.is_empty() {
             s.busy = true;
             EditKind::CommitChinese
@@ -1966,6 +2107,68 @@ mod english_mode_tests {
         assert_eq!(NormalMode::English.toggled(), NormalMode::Chinese);
         assert_eq!(NormalMode::Chinese.toggled(), NormalMode::English);
         assert!(!requires_model(Mode::Translate, EditKind::CommitChinese));
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    fn captured(mode: Mode, has_draft: bool, key: usize, ctrl: bool, shift: bool) -> bool {
+        capture_key(mode, true, false, has_draft, key, ctrl, false, shift, false)
+    }
+    #[test]
+    fn enter_belongs_to_the_app_unless_something_is_composed() {
+        for mode in [Mode::Chinese, Mode::Translate] {
+            assert!(!captured(mode, false, 13, false, false), "{mode:?}");
+            assert!(captured(mode, true, 13, false, false), "{mode:?}");
+        }
+        // Esc still leaves an empty temporary translation mode.
+        assert!(captured(Mode::Translate, false, 27, false, false));
+        assert!(!captured(Mode::Chinese, false, 27, false, false));
+    }
+    #[test]
+    fn ctrl_enter_translates_any_chinese_composition_but_nothing_else() {
+        assert!(captured(Mode::Chinese, true, 13, true, false));
+        assert!(captured(Mode::Translate, true, 13, true, false));
+        assert!(!captured(Mode::Chinese, false, 13, true, false));
+        assert!(!captured(Mode::English, true, 13, true, false));
+        for key in [0x41, 0x43, 0x56, 32, 8] {
+            assert!(
+                !captured(Mode::Chinese, true, key, true, false),
+                "Ctrl+{key}"
+            );
+        }
+        assert_eq!(confirms_as(Mode::Translate, true), EditKind::Translate);
+        assert_eq!(confirms_as(Mode::Translate, false), EditKind::CommitChinese);
+    }
+    #[test]
+    fn chinese_mode_emits_chinese_punctuation_without_a_draft() {
+        for key in [0xbc, 0xbe, 0xba, 0xbf, 0xde, 0xdb] {
+            assert!(captured(Mode::Chinese, false, key, false, false), "{key}");
+        }
+        assert!(
+            captured(Mode::Chinese, false, 0x31, false, true),
+            "Shift+1 is !"
+        );
+        assert!(
+            !captured(Mode::Chinese, false, 0x31, false, false),
+            "plain digits pass"
+        );
+        for key in [32, 8, 9, 37, 46] {
+            assert!(!captured(Mode::Chinese, false, key, false, false), "{key}");
+        }
+    }
+    #[test]
+    fn raw_commit_falls_back_to_visible_letters_without_an_engine() {
+        let mut state = State::new();
+        state.preedit = "ni hao".into();
+        commit_raw_input(&mut state);
+        assert_eq!(state.sentence, "nihao");
+        assert!(state.preedit.is_empty());
+        let mut partial = State::new();
+        partial.preedit = "你好shi jie".into();
+        commit_raw_input(&mut partial);
+        assert_eq!(partial.sentence, "你好shijie");
     }
 }
 
