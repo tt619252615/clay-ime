@@ -1,0 +1,11 @@
+[package]
+name = "clay-rime-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+clay-rime-client = { path = "../rime-client" }
+clay-rime-engine = { path = "../rime-engine" }
+serde_json = "1"
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography"] }
