@@ -13,6 +13,9 @@ struct Request {
     text: String,
     #[serde(default = "default_model")]
     model: String,
+    /// Load the model only (no text, no output needed).
+    #[serde(default)]
+    warmup: bool,
 }
 
 fn default_model() -> String {
@@ -40,7 +43,11 @@ fn run() -> Result<Response, String> {
     if request.version != 1 {
         return Err("unsupported protocol version".into());
     }
-    let result = ollama::translate(ollama::DEFAULT_ENDPOINT, &request.model, &request.text);
+    let result = if request.warmup {
+        ollama::warm_up(ollama::DEFAULT_ENDPOINT, &request.model).map(|()| String::new())
+    } else {
+        ollama::translate(ollama::DEFAULT_ENDPOINT, &request.model, &request.text)
+    };
     let (translation, error) = match result {
         Ok(text) => (Some(text), None),
         Err(error) => (None, Some(error)),
