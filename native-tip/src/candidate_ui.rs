@@ -3,17 +3,88 @@
 //! placement next to the composition, and the GDI text rasterizer.
 #[path = "skin.rs"]
 mod skin;
-pub use skin::InputMode;
-use skin::{Canvas, Mood, Preferences, Skin, TextRaster};
+use skin::{Canvas, Hit, Mood, Preferences, Skin, TextRaster};
+pub use skin::{InputMode, SelectionView};
 use std::{sync::OnceLock, time::Instant};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::*,
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+/// Posted to the owner (the TIP's message window) when the user clicks the
+/// card. WPARAM is a `UiAction` code, LPARAM the candidate index.
+pub const WM_CLAY_UI: u32 = WM_APP + 0x31;
+/// winuser.h; windows-sys files it under UI::Controls, which is not enabled here.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiAction {
+    Candidate(usize),
+    PrevPage,
+    NextPage,
+    /// Click on the selection-translation result: replace the selection.
+    Accept,
+}
+impl UiAction {
+    fn encode(self) -> (WPARAM, LPARAM) {
+        match self {
+            Self::Candidate(index) => (1, index as LPARAM),
+            Self::PrevPage => (2, 0),
+            Self::NextPage => (3, 0),
+            Self::Accept => (4, 0),
+        }
+    }
+    pub fn decode(wparam: usize, lparam: isize) -> Option<Self> {
+        match wparam {
+            1 if (0..9).contains(&lparam) => Some(Self::Candidate(lparam as usize)),
+            2 => Some(Self::PrevPage),
+            3 => Some(Self::NextPage),
+            4 => Some(Self::Accept),
+            _ => None,
+        }
+    }
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+/// %LOCALAPPDATA%\\ClayIME\\settings.json, read once per process.
+fn settings() -> Option<&'static serde_json::Value> {
+    static SETTINGS: OnceLock<Option<serde_json::Value>> = OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .map(|p| p.join("ClayIME/settings.json"))
+                .and_then(|p| std::fs::read(p).ok())
+                .filter(|b| b.len() < 65536)
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        })
+        .as_ref()
+}
+/// `"theme": "light" | "dark" | "auto"` (default: follow Windows app mode).
+fn dark_theme() -> bool {
+    match settings().and_then(|s| s["theme"].as_str()) {
+        Some("light") => false,
+        Some("dark") => true,
+        _ => unsafe {
+            use windows_sys::Win32::System::Registry::*;
+            let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let name = wide("AppsUseLightTheme");
+            let mut value: u32 = 1;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut value as *mut u32 as *mut _,
+                &mut size,
+            ) == 0
+                && value == 0
+        },
+    }
 }
 fn preferences() -> Preferences {
     static PREFS: OnceLock<Preferences> = OnceLock::new();
@@ -27,22 +98,14 @@ fn preferences() -> Preferences {
                 0,
             );
         }
-        let settings = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .map(|p| p.join("ClayIME/settings.json"))
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|b| b.len() < 65536)
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let settings = settings();
         Preferences {
             animations: system != 0
                 && settings
-                    .as_ref()
                     .and_then(|s| s["animations"].as_bool())
                     .unwrap_or(true),
-            mascot: settings
-                .as_ref()
-                .and_then(|s| s["mascot"].as_bool())
-                .unwrap_or(true),
+            mascot: settings.and_then(|s| s["mascot"].as_bool()).unwrap_or(true),
+            hints: settings.and_then(|s| s["hints"].as_bool()).unwrap_or(true),
         }
     })
 }
@@ -70,6 +133,12 @@ struct Content {
     position: POINT,
     size: SIZE,
     visible: bool,
+    /// TIP message window that receives `WM_CLAY_UI`.
+    owner: HWND,
+    /// Hit under the left button when it went down; a click needs both ends.
+    pressed: Option<Hit>,
+    tracking_leave: bool,
+    theme_checked: Option<Instant>,
 }
 pub struct CandidateUi {
     hwnd: HWND,
@@ -89,15 +158,23 @@ impl CandidateUi {
                 position: POINT { x: 0, y: 0 },
                 size: SIZE { cx: 0, cy: 0 },
                 visible: false,
+                owner: std::ptr::null_mut(),
+                pressed: None,
+                tracking_leave: false,
+                theme_checked: None,
             }),
         }
     }
     pub fn set_input_mode(&mut self, mode: InputMode) {
         self.content.skin.input_mode = mode;
     }
+    /// Window that receives click actions (`WM_CLAY_UI`).
+    pub fn set_owner(&mut self, owner: HWND) {
+        self.content.owner = owner;
+    }
     /// Without a composition there is no fresh text extent: prefer the system
     /// caret of the focused window over a stale anchor from an earlier edit.
-    fn anchor_to_caret(&mut self) {
+    pub fn anchor_to_caret(&mut self) {
         unsafe {
             let mut info: GUITHREADINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
@@ -121,6 +198,7 @@ impl CandidateUi {
     pub fn flash_input_mode_hint(&mut self, mode: InputMode) {
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
+        skin.selection = None;
         skin.error_hint = false;
         skin.input_mode = mode;
         skin.mode_hint = true;
@@ -139,6 +217,7 @@ impl CandidateUi {
     pub fn flash_error(&mut self, title: &str, action: &str) {
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
+        skin.selection = None;
         skin.mode_hint = true;
         skin.error_hint = true;
         skin.mood = Mood::Peek;
@@ -164,6 +243,7 @@ impl CandidateUi {
     }
     pub fn show(&mut self, text: &str, candidates: &[String], status: &str) {
         let skin = &mut self.content.skin;
+        skin.selection = None;
         skin.error_hint = false;
         skin.mode_hint = false;
         let mood = if skin.input_mode == InputMode::Translate
@@ -187,19 +267,50 @@ impl CandidateUi {
         skin.status = status.into();
         self.reveal();
     }
-    /// Short non-activating completion badge; contains no input text.
-    pub fn flash_success(&mut self) {
+    /// "Translate selection" card below the selected text: pending (counter),
+    /// result (Enter/click replaces) or error.
+    pub fn show_selection(&mut self, view: SelectionView) {
         let skin = &mut self.content.skin;
+        skin.error_hint = false;
+        skin.mode_hint = false;
+        let mood = if view.pending() {
+            Mood::Thinking
+        } else {
+            Mood::Peek
+        };
+        if mood != skin.mood || skin.selection.is_none() {
+            skin.mood = mood;
+            skin.since = Instant::now();
+        }
+        skin.candidates.clear();
+        skin.status.clear();
+        skin.selection = Some(view);
+        self.reveal();
+    }
+    /// Short non-activating completion badge; contains no input text.
+    pub fn flash_success(&mut self, title: &str) {
+        let skin = &mut self.content.skin;
+        skin.selection = None;
         skin.error_hint = false;
         skin.mode_hint = false;
         skin.mood = Mood::Success;
         skin.since = Instant::now();
-        skin.text = "英文已上屏".into();
+        skin.text = title.into();
         skin.candidates.clear();
         skin.status.clear();
         self.reveal();
     }
     fn reveal(&mut self) {
+        // Follow a Windows light/dark switch without polling: re-read the
+        // (cheap) registry value at most every two seconds while in use.
+        if self
+            .content
+            .theme_checked
+            .is_none_or(|at| at.elapsed().as_secs() >= 2)
+        {
+            self.content.theme_checked = Some(Instant::now());
+            self.content.skin.dark = dark_theme();
+        }
         unsafe {
             if self.hwnd.is_null() {
                 static CLASS: OnceLock<u16> = OnceLock::new();
@@ -214,15 +325,15 @@ impl CandidateUi {
                     let mut wc: WNDCLASSW = std::mem::zeroed();
                     wc.lpfnWndProc = Some(window_proc);
                     wc.hInstance = module;
+                    wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
                     wc.lpszClassName = class.as_ptr();
                     RegisterClassW(&wc)
                 });
                 self.hwnd = CreateWindowExW(
-                    WS_EX_LAYERED
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_TOPMOST
-                        | WS_EX_TRANSPARENT,
+                    // Not WS_EX_TRANSPARENT: candidates are clickable. Fully
+                    // transparent pixels (mascot surroundings) still pass clicks
+                    // through, and WS_EX_NOACTIVATE keeps focus in the document.
+                    WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                     class.as_ptr(),
                     wide("陶陶输入法 · 候选条").as_ptr(),
                     WS_POPUP,
@@ -252,6 +363,9 @@ impl CandidateUi {
     }
     pub fn hide(&mut self) {
         self.content.visible = false;
+        self.content.pressed = None;
+        self.content.skin.hovered = None;
+        self.content.skin.selection = None;
         if !self.hwnd.is_null() {
             unsafe {
                 KillTimer(self.hwnd, 1);
@@ -345,7 +459,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             1
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
-        WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_NCHITTEST => {
+            // Transient badges and the shadow margin never block the document.
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Content;
+            if ptr.is_null() || !(*ptr).visible || (*ptr).skin.compact() {
+                return HTTRANSPARENT as isize;
+            }
+            let mut point = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut point);
+            if (*ptr).skin.hit_test(point.x, point.y) == Hit::Outside {
+                HTTRANSPARENT as isize
+            } else {
+                HTCLIENT as isize
+            }
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Content;
+            if !ptr.is_null() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mouse(hwnd, &mut *ptr, msg, wp, lp)
+                }));
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = std::mem::zeroed();
@@ -366,6 +505,81 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+/// Hover, click and wheel on the card. Never takes focus: actions are posted to
+/// the TIP, which applies them through a normal TSF edit session.
+unsafe fn mouse(hwnd: HWND, data: &mut Content, msg: u32, wp: WPARAM, lp: LPARAM) {
+    if !data.visible {
+        return;
+    }
+    let point = (
+        (lp & 0xffff) as i16 as i32,
+        ((lp >> 16) & 0xffff) as i16 as i32,
+    );
+    let post = |action: UiAction| {
+        if !data.owner.is_null() {
+            let (w, l) = action.encode();
+            PostMessageW(data.owner, WM_CLAY_UI, w, l);
+        }
+    };
+    match msg {
+        WM_MOUSEMOVE => {
+            if !data.tracking_leave {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                data.tracking_leave = TrackMouseEvent(&mut track) != 0;
+            }
+            let hit = data.skin.hit_test(point.0, point.1);
+            if data.skin.set_hover(hit) {
+                render(hwnd, data);
+            }
+        }
+        WM_MOUSELEAVE => {
+            data.tracking_leave = false;
+            data.pressed = None;
+            if data.skin.set_hover(Hit::Outside) {
+                render(hwnd, data);
+            }
+        }
+        WM_LBUTTONDOWN => data.pressed = Some(data.skin.hit_test(point.0, point.1)),
+        WM_LBUTTONUP => {
+            let hit = data.skin.hit_test(point.0, point.1);
+            if data.pressed.take() != Some(hit) {
+                return;
+            }
+            match hit {
+                Hit::Candidate(index) => post(UiAction::Candidate(index)),
+                Hit::PrevPage => post(UiAction::PrevPage),
+                Hit::NextPage => post(UiAction::NextPage),
+                Hit::Panel
+                    if data
+                        .skin
+                        .selection
+                        .as_ref()
+                        .is_some_and(|view| view.result.is_some()) =>
+                {
+                    post(UiAction::Accept)
+                }
+                _ => (),
+            }
+        }
+        WM_MOUSEWHEEL => {
+            if data.skin.candidates.is_empty() {
+                return;
+            }
+            let delta = ((wp >> 16) & 0xffff) as i16;
+            if delta > 0 && data.skin.has_prev_page {
+                post(UiAction::PrevPage);
+            } else if delta < 0 && data.skin.has_next_page {
+                post(UiAction::NextPage);
+            }
+        }
+        _ => (),
     }
 }
 unsafe fn dib(width: i32, height: i32) -> (HDC, HBITMAP, HGDIOBJ, *mut u8) {

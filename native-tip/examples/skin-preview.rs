@@ -30,6 +30,12 @@ fn main() {
             "error",
             "thinking",
             "success",
+            "dark",
+            "minimal",
+            "selection",
+            "selection-dark",
+            "selection-pending",
+            "selection-error",
         ] {
             for scale in [1.0, 1.5, 2.0] {
                 let path = folder.join(format!(
@@ -42,12 +48,12 @@ fn main() {
         }
         return;
     }
-    println!("SKIN PREVIEW ONLY: not a TSF / translation verification. Showing a non-activating strip for 25 seconds.");
+    println!("SKIN PREVIEW ONLY: not a TSF / translation verification. Showing a non-activating strip for 30 seconds.");
     let mut ui = candidate_ui::CandidateUi::new();
     ui.set_anchor(500, 380, 400);
     let started = std::time::Instant::now();
     let mut phase = u32::MAX;
-    while started.elapsed().as_secs() < 25 {
+    while started.elapsed().as_secs() < 30 {
         let next = (started.elapsed().as_secs() / 5) as u32;
         if phase != next {
             phase = next;
@@ -60,7 +66,13 @@ fn main() {
                 0 | 2 => ui.show("ni", &["你".into(), "呢".into(), "妮".into()], ""),
                 1 => ui.flash_input_mode_hint(candidate_ui::InputMode::English),
                 3 => ui.show("我稍后发给你", &[], "正在本机翻译 · Esc 取消"),
-                _ => ui.flash_success(),
+                4 => ui.show_selection(candidate_ui::SelectionView {
+                    source: "Ship it after lunch.".into(),
+                    to_chinese: true,
+                    result: Some("午饭后发布。".into()),
+                    error: None,
+                }),
+                _ => ui.flash_success("英文已上屏"),
             }
         }
         if phase == 0 || phase == 2 {

@@ -16,6 +16,9 @@ struct Request {
     /// Load the model only (no text, no output needed).
     #[serde(default)]
     warmup: bool,
+    /// "en" (default, Chinese draft -> English) or "zh" (selected text -> Chinese).
+    #[serde(default)]
+    target: String,
 }
 
 fn default_model() -> String {
@@ -46,7 +49,12 @@ fn run() -> Result<Response, String> {
     let result = if request.warmup {
         ollama::warm_up(ollama::DEFAULT_ENDPOINT, &request.model).map(|()| String::new())
     } else {
-        ollama::translate(ollama::DEFAULT_ENDPOINT, &request.model, &request.text)
+        ollama::translate_to(
+            ollama::DEFAULT_ENDPOINT,
+            &request.model,
+            &request.text,
+            ollama::Target::from_code(&request.target),
+        )
     };
     let (translation, error) = match result {
         Ok(text) => (Some(text), None),
