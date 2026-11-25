@@ -590,7 +590,19 @@ fn requires_model(mode: Mode, kind: EditKind) -> bool {
     mode == Mode::Translate && kind == EditKind::Translate
 }
 fn is_toggle_shortcut(key: usize, ctrl: bool, alt: bool, shift: bool) -> bool {
-    key == 0x45 && ctrl && alt && !shift
+    ctrl && ((key == 0x45 && alt && !shift) || (key == 0x7b && shift && !alt))
+}
+
+fn is_quick_draft_key(key: usize, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    key == 0x77 && !ctrl && !alt && !shift && !win // VK_F8
+}
+
+fn candidate_edit_kind(mode: Mode, has_confirmed_text: bool) -> EditKind {
+    if mode == Mode::Chinese && has_confirmed_text {
+        EditKind::CommitChinese
+    } else {
+        EditKind::Update
+    }
 }
 fn normal_toggle_shortcut(key: usize, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
     key == 32 && ctrl && !alt && !shift && !win
@@ -619,6 +631,11 @@ fn capture_key(
     }
     if mode == Mode::English || !engine_ready {
         return false;
+    }
+    if is_quick_draft_key(key, ctrl, alt, shift, win) {
+        // Leave F8 to the app unless Clay owns a draft. During translation,
+        // swallowing a repeat is safer than exiting or delivering it to the app.
+        return has_draft;
     }
     if busy {
         return (mode == Mode::Translate && ctrl && !alt && key == 13)
@@ -1487,12 +1504,10 @@ fn feed_key(state: &Rc<RefCell<State>>, ctx: &ITfContext, key: Option<(u32, u32)
     s.generation = s.generation.wrapping_add(1);
     // Normal composing: the candidate bar shows mode-specific key hints.
     s.status.clear();
-    let kind = if s.mode == Mode::Chinese && !s.sentence.is_empty() {
+    let kind = candidate_edit_kind(s.mode, !s.sentence.is_empty());
+    if kind == EditKind::CommitChinese {
         s.busy = true;
-        EditKind::CommitChinese
-    } else {
-        EditKind::Update
-    };
+    }
     let draft = s.draft();
     drop(s);
     request_edit(state, ctx, draft, kind)
@@ -1753,11 +1768,19 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return Ok(false.into());
         };
-        if is_toggle_shortcut(w.0, ctrl, alt, shift) && !win_held() {
+        let quick_draft = is_quick_draft_key(w.0, ctrl, alt, shift, win_held());
+        if quick_draft && s.draft().is_empty() {
+            return Ok(false.into());
+        }
+        if quick_draft || (is_toggle_shortcut(w.0, ctrl, alt, shift) && !win_held()) {
             if (l.0 as usize) & (1 << 30) != 0 {
                 return Ok(true.into());
             }
+            if quick_draft && (s.busy || s.mode != Mode::Chinese) {
+                return Ok(true.into());
+            }
             if s.mode == Mode::Translate {
+                diagnostics::event("translation_draft_mode_exited", "shortcut");
                 let target = s.normal_mode;
                 drop(s);
                 switch_normal_mode(&self.state, &ctx, target)?;
@@ -1777,6 +1800,10 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             s.generation = s.generation.wrapping_add(1);
             s.busy = false;
             s.mode = Mode::Translate;
+            diagnostics::event(
+                "translation_draft_mode_entered",
+                if quick_draft { "quick_key" } else { "shortcut" },
+            );
             s.pending_mode_hint = None;
             s.context = Some(ctx.clone());
             s.status.clear();
@@ -2240,6 +2267,31 @@ mod english_mode_tests {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn f8_only_captures_an_active_clay_draft_without_modifiers() {
+        let f8 = 0x77;
+        assert!(captured(Mode::Chinese, true, f8, false, false));
+        assert!(captured(Mode::Translate, true, f8, false, false));
+        for mode in [Mode::Chinese, Mode::English, Mode::Translate] {
+            assert!(!captured(mode, false, f8, false, false));
+        }
+        assert!(!captured(Mode::English, true, f8, false, false));
+        assert!(!captured(Mode::Chinese, true, f8, true, false));
+        assert!(!captured(Mode::Chinese, true, f8, false, true));
+        for (engine_ready, alt, win) in [(false, false, false), (true, true, false), (true, false, true)] {
+            assert!(!capture_key(
+                Mode::Chinese, engine_ready, false, true, f8, false, alt, false, win,
+            ));
+        }
+    }
+    #[test]
+    fn alternate_draft_shortcut_and_candidate_confirmation_keep_draft_open() {
+        assert!(is_toggle_shortcut(0x7b, true, false, true));
+        assert!(!is_toggle_shortcut(0x7b, true, true, true));
+        assert!(!is_toggle_shortcut(0x7b, false, false, true));
+        assert_eq!(candidate_edit_kind(Mode::Chinese, true), EditKind::CommitChinese);
+        assert_eq!(candidate_edit_kind(Mode::Translate, true), EditKind::Update);
+    }
     fn captured(mode: Mode, has_draft: bool, key: usize, ctrl: bool, shift: bool) -> bool {
         capture_key(mode, true, false, has_draft, key, ctrl, false, shift, false)
     }

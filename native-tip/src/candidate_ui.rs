@@ -207,7 +207,7 @@ impl CandidateUi {
         skin.text = match mode {
             InputMode::Chinese => "中文输入",
             InputMode::English => "英文输入",
-            InputMode::Translate => "翻译输入 · 中→英",
+            InputMode::Translate => "翻译草稿 · 中→英",
         }
         .into();
         skin.candidates.clear();
