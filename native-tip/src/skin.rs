@@ -751,7 +751,7 @@ impl Skin {
             self.status.clone()
         } else if self.mode_hint {
             match self.input_mode {
-                InputMode::Translate => "输入中文，Ctrl+Enter 译成英文 · Esc 退出",
+                InputMode::Translate => "空格选词留在草稿 · Ctrl+Enter 翻译",
                 InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译",
                 InputMode::Chinese => "Ctrl+Enter 拼音译英 · 选中文字 Ctrl+Alt+T 翻译",
             }
@@ -781,11 +781,11 @@ impl Skin {
             InputMode::Translate if self.candidates.is_empty() => {
                 "Ctrl+Enter 译成英文 · Enter 中文上屏 · Esc 取消".into()
             }
-            InputMode::Translate => "空格选词 · Ctrl+Enter 译成英文 · Enter 原样上屏".into(),
+            InputMode::Translate => "空格选词加入草稿 · Ctrl+Enter 译成英文".into(),
             _ if self.candidates.is_empty() => "Enter 上屏 · Esc 取消".into(),
-            _ if self.raw_preview.is_empty() => "空格选词 · Ctrl+Enter 译成英文".into(),
+            _ if self.raw_preview.is_empty() => "空格选词 · F8 翻译草稿 · Ctrl+Enter 译英".into(),
             _ => format!(
-                "空格选词 · Enter 输出 {} · Ctrl+Enter 译英",
+                "F8 翻译草稿 · Ctrl+Enter 译英 · Enter 输出 {}",
                 shorten(&self.raw_preview, 14)
             ),
         }
@@ -843,7 +843,7 @@ impl Skin {
             g.chip_text = match self.input_mode {
                 InputMode::Chinese => "中",
                 InputMode::English => "英",
-                InputMode::Translate => "中→英",
+                InputMode::Translate => "翻译草稿",
             };
             let chip_w = raster.measure(g.chip_text, px(CHIP_PX), false) as f32 + p(12.0);
             let preedit_w = raster.measure(&self.text, px(PREEDIT_PX), false) as f32;
@@ -1534,7 +1534,7 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.text = if scenario == "english" {
                 "英文输入"
             } else {
-                "翻译输入 · 中→英"
+                "翻译草稿 · 中→英"
             }
             .into();
         }
@@ -1767,6 +1767,7 @@ mod tests {
     fn enter_hint_previews_the_raw_letters() {
         let skin = preview_skin("candidate", 1.0);
         assert!(skin.hint().contains("Enter 输出 nihao"));
+        assert!(skin.hint().contains("F8 翻译草稿"));
         let mut translate = preview_skin("translate", 1.0);
         assert!(translate.hint().contains("Ctrl+Enter 译成英文"));
         translate.status = "无法连接本机 Ollama".into();
