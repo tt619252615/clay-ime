@@ -11,18 +11,54 @@ use std::{
     time::Instant,
 };
 
-// Warm cream paper, terracotta accent.
-const INK: [u8; 3] = [74, 49, 36];
-const INK_SOFT: [u8; 3] = [128, 96, 76];
-const INK_FAINT: [u8; 3] = [164, 132, 110];
-const ACCENT: [u8; 3] = [178, 80, 36];
-const NOTICE: [u8; 3] = [176, 64, 30];
-const PAPER: [u8; 3] = [255, 249, 240];
-const EDGE: [u8; 3] = [226, 200, 178];
-const PILL: [u8; 3] = [255, 219, 194];
-const SHADOW: [u8; 3] = [99, 58, 36];
-const CHIP_ZH: [u8; 3] = [240, 229, 212];
-const CHIP_TR: [u8; 3] = [252, 216, 190];
+/// Colours of one theme. Light: warm cream paper, terracotta accent. Dark:
+/// warm charcoal with the same accent hue, following Windows "app mode".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    ink: [u8; 3],
+    ink_soft: [u8; 3],
+    ink_faint: [u8; 3],
+    accent: [u8; 3],
+    notice: [u8; 3],
+    paper: [u8; 3],
+    edge: [u8; 3],
+    pill: [u8; 3],
+    hover: [u8; 3],
+    shadow: [u8; 3],
+    shadow_alpha: f32,
+    chip_zh: [u8; 3],
+    chip_tr: [u8; 3],
+}
+pub const LIGHT: Palette = Palette {
+    ink: [74, 49, 36],
+    ink_soft: [128, 96, 76],
+    ink_faint: [164, 132, 110],
+    accent: [178, 80, 36],
+    notice: [176, 64, 30],
+    paper: [255, 249, 240],
+    edge: [226, 200, 178],
+    pill: [255, 219, 194],
+    hover: [246, 232, 216],
+    shadow: [99, 58, 36],
+    shadow_alpha: 0.0019,
+    chip_zh: [240, 229, 212],
+    chip_tr: [252, 216, 190],
+};
+pub const DARK: Palette = Palette {
+    ink: [246, 236, 227],
+    ink_soft: [204, 186, 172],
+    ink_faint: [154, 136, 124],
+    accent: [255, 156, 110],
+    notice: [255, 142, 104],
+    paper: [40, 34, 31],
+    edge: [78, 66, 60],
+    pill: [96, 58, 40],
+    hover: [58, 49, 45],
+    shadow: [0, 0, 0],
+    shadow_alpha: 0.0055,
+    chip_zh: [62, 54, 50],
+    chip_tr: [98, 56, 36],
+};
 
 // Geometry in DIPs (scaled by monitor DPI).
 const MARGIN: f32 = 10.0; // transparent space for the soft shadow
@@ -52,6 +88,10 @@ const SPRITE_REST: f32 = 0.17; // part of the sprite height resting on the card
 const MIN_CARD_W: f32 = 236.0;
 const MIN_COMPACT_W: f32 = 210.0;
 const MAX_CARD_W: f32 = 760.0;
+const SELECTION_MAX_W: f32 = 520.0;
+const RESULT_PX: f32 = 16.0;
+const RESULT_LINE_H: f32 = 24.0;
+const SELECTION_LINES: usize = 4;
 const HINT_SECONDS: f32 = 1.65;
 const ERROR_SECONDS: f32 = 3.2;
 const SUCCESS_SECONDS: f32 = 1.15;
@@ -93,6 +133,32 @@ pub enum Mood {
 pub struct Preferences {
     pub animations: bool,
     pub mascot: bool,
+    /// Key-hint row under the candidates. Off: a two-row strip like the
+    /// system IME; status/error messages still show.
+    pub hints: bool,
+}
+/// What the pointer is over, in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Candidate(usize),
+    PrevPage,
+    NextPage,
+    /// Somewhere else on the card (selection-translation result, badge, ...).
+    Panel,
+    Outside,
+}
+/// "Translate selected text" card: the source, then the pending/finished result.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelectionView {
+    pub source: String,
+    pub to_chinese: bool,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+impl SelectionView {
+    pub fn pending(&self) -> bool {
+        self.result.is_none() && self.error.is_none()
+    }
 }
 
 pub fn wave_mix(seconds: f32) -> f32 {
@@ -384,6 +450,8 @@ struct Geometry {
     hint: String,
     subtitle: String,
     sprite_w: u32,
+    /// Wrapped selection-translation result (or error) lines.
+    lines: Vec<String>,
 }
 
 fn fit(
@@ -426,6 +494,101 @@ fn shorten(value: &str, max_chars: usize) -> String {
     }
 }
 
+/// ASCII words keep their trailing spaces; every other character (CJK) is a
+/// break opportunity of its own.
+fn wrap_tokens(paragraph: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    for ch in paragraph.chars() {
+        if ch == ' ' {
+            word.push(ch);
+            tokens.push(std::mem::take(&mut word));
+        } else if ch.is_ascii() {
+            if word.ends_with(' ') {
+                tokens.push(std::mem::take(&mut word));
+            }
+            word.push(ch);
+        } else {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            tokens.push(ch.to_string());
+        }
+    }
+    if !word.is_empty() {
+        tokens.push(word);
+    }
+    tokens
+}
+/// A single token wider than the line (long URL): break it by characters.
+fn hard_break(
+    raster: &mut dyn TextRaster,
+    line: String,
+    px: i32,
+    max_w: f32,
+    lines: &mut Vec<String>,
+) -> String {
+    if raster.measure(line.trim_end(), px, false) as f32 <= max_w {
+        return line;
+    }
+    let mut piece = String::new();
+    for ch in line.chars() {
+        let next = format!("{piece}{ch}");
+        if !piece.is_empty() && raster.measure(next.trim_end(), px, false) as f32 > max_w {
+            lines.push(std::mem::replace(&mut piece, ch.to_string()));
+        } else {
+            piece = next;
+        }
+    }
+    piece
+}
+/// Greedy word wrap into at most `max_lines`; the last kept line ends in "…"
+/// when text was cut.
+fn wrap(
+    raster: &mut dyn TextRaster,
+    text: &str,
+    px: i32,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for token in wrap_tokens(paragraph.trim_end()) {
+            if lines.len() > max_lines {
+                break;
+            }
+            let joined = format!("{line}{token}");
+            if line.is_empty() || raster.measure(joined.trim_end(), px, false) as f32 <= max_w {
+                line = hard_break(raster, joined, px, max_w, &mut lines);
+            } else {
+                lines.push(line.trim_end().to_string());
+                line = hard_break(
+                    raster,
+                    token.trim_start().to_string(),
+                    px,
+                    max_w,
+                    &mut lines,
+                );
+            }
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    lines.retain(|line| !line.is_empty());
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        let mut last: Vec<char> = lines.pop().unwrap_or_default().chars().collect();
+        while !last.is_empty()
+            && raster.measure(&format!("{}…", last.iter().collect::<String>()), px, false) as f32
+                > max_w
+        {
+            last.pop();
+        }
+        lines.push(format!("{}…", last.iter().collect::<String>().trim_end()));
+    }
+    lines
+}
+
 // ------------------------------------------------------------------- skin
 pub struct Skin {
     pub text: String,
@@ -443,6 +606,11 @@ pub struct Skin {
     pub input_mode: InputMode,
     pub mode_hint: bool,
     pub error_hint: bool,
+    /// Follow Windows dark app mode.
+    pub dark: bool,
+    /// Pointer hover; only interactive targets are kept.
+    pub hovered: Option<Hit>,
+    pub selection: Option<SelectionView>,
     revision: u64,
     geom: Geometry,
     sprites: Vec<(Mood, u32, RgbaImage)>,
@@ -468,6 +636,9 @@ impl Skin {
             input_mode: InputMode::Chinese,
             mode_hint: false,
             error_hint: false,
+            dark: false,
+            hovered: None,
+            selection: None,
             revision: 0,
             geom: Geometry::default(),
             sprites: vec![],
@@ -476,7 +647,54 @@ impl Skin {
         }
     }
     pub fn compact(&self) -> bool {
-        self.mood != Mood::Peek || self.mode_hint
+        self.selection.is_none() && (self.mood != Mood::Peek || self.mode_hint)
+    }
+    fn palette(&self) -> &'static Palette {
+        if self.dark {
+            &DARK
+        } else {
+            &LIGHT
+        }
+    }
+    fn selection_pending(&self) -> bool {
+        self.selection.as_ref().is_some_and(SelectionView::pending)
+    }
+    /// Map a window-pixel position to what is under it.
+    pub fn hit_test(&self, x: i32, y: i32) -> Hit {
+        let (x, y) = (x as f32, y as f32);
+        let g = &self.geom;
+        let [l, t, r, b] = g.card;
+        if !(x >= l && x < r && y >= t && y < b) {
+            return Hit::Outside;
+        }
+        if g.compact || self.selection.is_some() || !(y >= g.row2.0 && y < g.row2.1) {
+            return Hit::Panel;
+        }
+        for (index, cell) in g.cells.iter().enumerate() {
+            if x >= cell.left && x < cell.left + cell.width {
+                return Hit::Candidate(index);
+            }
+        }
+        if let Some(arrows) = g.arrows_left {
+            let half = ARROWS_W * self.scale * 0.5;
+            if x >= arrows && x < arrows + half && self.has_prev_page {
+                return Hit::PrevPage;
+            }
+            if x >= arrows + half && x < arrows + 2.0 * half && self.has_next_page {
+                return Hit::NextPage;
+            }
+        }
+        Hit::Panel
+    }
+    /// Update hover; returns whether a repaint is needed.
+    pub fn set_hover(&mut self, hit: Hit) -> bool {
+        let hovered = match hit {
+            Hit::Candidate(_) | Hit::PrevPage | Hit::NextPage => Some(hit),
+            Hit::Panel | Hit::Outside => None,
+        };
+        let changed = hovered != self.hovered;
+        self.hovered = hovered;
+        changed
     }
     fn hold_seconds(&self) -> Option<f32> {
         if self.mode_hint {
@@ -524,7 +742,8 @@ impl Skin {
                     "本地翻译中".into()
                 }
             }
-            _ => "英文已上屏".into(),
+            _ if self.text.is_empty() => "英文已上屏".into(),
+            _ => self.text.clone(),
         }
     }
     fn subtitle(&self) -> String {
@@ -533,14 +752,25 @@ impl Skin {
         } else if self.mode_hint {
             match self.input_mode {
                 InputMode::Translate => "输入中文，Ctrl+Enter 译成英文 · Esc 退出",
-                InputMode::English => "字母原样输入 · Shift 切回中文",
-                InputMode::Chinese => "Shift 切英文 · 拼音时 Ctrl+Enter 直接译英",
+                InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译",
+                InputMode::Chinese => "Ctrl+Enter 拼音译英 · 选中文字 Ctrl+Alt+T 翻译",
             }
             .into()
         } else if self.mood == Mood::Thinking {
             "Ollama 本地模型 · Esc 停止并保留中文".into()
         } else {
             String::new()
+        }
+    }
+    /// The key-hint row is shown when enabled, and always for a status/error.
+    fn hint_row(&self) -> bool {
+        self.prefs.hints || !self.status.is_empty()
+    }
+    fn selection_hint(&self) -> String {
+        match &self.selection {
+            Some(view) if view.pending() => "Esc 停止".into(),
+            Some(view) if view.error.is_some() => "Ctrl+Alt+T 重试 · Esc 关闭".into(),
+            _ => "Enter 替换选中文字 · Ctrl+C 复制 · Esc 关闭".into(),
         }
     }
     fn hint(&self) -> String {
@@ -586,7 +816,10 @@ impl Skin {
             ..Default::default()
         };
         let (card_w, card_h);
-        if compact {
+        if self.selection.is_some() {
+            (card_w, card_h) =
+                self.layout_selection(raster, &mut g, max_card, mascot_reserve, top_space);
+        } else if compact {
             let title_probe = if self.mood == Mood::Thinking && !self.mode_hint {
                 "本地翻译中 · 88s".to_string()
             } else {
@@ -642,7 +875,11 @@ impl Skin {
             if paging {
                 row2_w += p(ARROWS_W);
             }
-            let hint = self.hint();
+            let hint = if self.hint_row() {
+                self.hint()
+            } else {
+                String::new()
+            };
             let hint_w = raster.measure(&hint, px(HINT_PX), false) as f32;
             card_w = (row1_w.max(row2_w).max(hint_w) + 2.0 * p(PAD_X))
                 .clamp(p(MIN_CARD_W).min(max_card), max_card);
@@ -652,7 +889,12 @@ impl Skin {
             } else {
                 ROW_GAP + ROW2_H
             };
-            card_h = p(PAD_Y * 2.0 + ROW1_H + row2_h + ROW_GAP + ROW3_H);
+            let row3_h = if self.hint_row() {
+                ROW_GAP + ROW3_H
+            } else {
+                0.0
+            };
+            card_h = p(PAD_Y * 2.0 + ROW1_H + row2_h + row3_h);
             let inner = card_w - 2.0 * p(PAD_X);
             // Too many long candidates for the monitor: shorten the widest ones.
             let mut guard = 0;
@@ -700,7 +942,11 @@ impl Skin {
             } else {
                 (g.row1.1 + p(ROW_GAP), g.row1.1 + p(ROW_GAP) + p(ROW2_H))
             };
-            g.row3 = (g.row2.1 + p(ROW_GAP), g.row2.1 + p(ROW_GAP) + p(ROW3_H));
+            g.row3 = if self.hint_row() {
+                (g.row2.1 + p(ROW_GAP), g.row2.1 + p(ROW_GAP) + p(ROW3_H))
+            } else {
+                (g.row2.1, g.row2.1)
+            };
             let chip_left = p(MARGIN) + p(PAD_X);
             let chip_mid = (g.row1.0 + g.row1.1) * 0.5;
             g.chip = [
@@ -718,6 +964,85 @@ impl Skin {
         size
     }
 
+    /// Selection-translation card: chip + source, wrapped result, key hint.
+    fn layout_selection(
+        &self,
+        raster: &mut dyn TextRaster,
+        g: &mut Geometry,
+        max_card: f32,
+        mascot_reserve: f32,
+        top_space: f32,
+    ) -> (f32, f32) {
+        let s = self.scale;
+        let p = |v: f32| v * s;
+        let px = |v: f32| (v * s).round() as i32;
+        let Some(view) = self.selection.as_ref() else {
+            return (p(MIN_CARD_W), p(PAD_Y * 2.0 + ROW1_H));
+        };
+        g.chip_text = if view.to_chinese {
+            "英→中"
+        } else {
+            "中→英"
+        };
+        let chip_w = raster.measure(g.chip_text, px(CHIP_PX), false) as f32 + p(12.0);
+        let cap = max_card.min(p(SELECTION_MAX_W));
+        let inner_cap = cap - 2.0 * p(PAD_X);
+        let body = view
+            .result
+            .as_deref()
+            .or(view.error.as_deref())
+            .unwrap_or("");
+        g.lines = if view.pending() {
+            vec![]
+        } else {
+            wrap(raster, body, px(RESULT_PX), inner_cap, SELECTION_LINES)
+        };
+        let body_w = if view.pending() {
+            raster.measure("本地翻译中 · 88s", px(RESULT_PX), false) as f32
+        } else {
+            g.lines
+                .iter()
+                .map(|line| raster.measure(line, px(RESULT_PX), false) as f32)
+                .fold(0.0, f32::max)
+        };
+        let source_w = raster.measure(&view.source, px(PREEDIT_PX), false) as f32;
+        let row1_w = chip_w + p(8.0) + source_w + mascot_reserve;
+        let hint = self.selection_hint();
+        let hint_w = raster.measure(&hint, px(HINT_PX), false) as f32;
+        let card_w =
+            (row1_w.max(body_w).max(hint_w) + 2.0 * p(PAD_X)).clamp(p(MIN_CARD_W).min(cap), cap);
+        let inner = card_w - 2.0 * p(PAD_X);
+        g.preedit = fit(
+            raster,
+            &view.source.replace(['\r', '\n'], " "),
+            px(PREEDIT_PX),
+            false,
+            inner - chip_w - p(8.0) - mascot_reserve,
+            false,
+        );
+        g.hint = fit(raster, &hint, px(HINT_PX), false, inner, false);
+        let body_h = p(RESULT_LINE_H) * g.lines.len().max(1) as f32;
+        let row1_top = top_space + p(PAD_Y);
+        g.row1 = (row1_top, row1_top + p(ROW1_H));
+        g.row2 = (g.row1.1 + p(ROW_GAP), g.row1.1 + p(ROW_GAP) + body_h);
+        // A little more air above the hint than in the candidate bar: the body
+        // is running text, not a row of chips.
+        g.row3 = (
+            g.row2.1 + p(ROW_GAP + 4.0),
+            g.row2.1 + p(ROW_GAP + 4.0) + p(ROW3_H),
+        );
+        let chip_left = p(MARGIN) + p(PAD_X);
+        let chip_mid = (g.row1.0 + g.row1.1) * 0.5;
+        g.chip = [
+            chip_left,
+            chip_mid - p(9.0),
+            chip_left + chip_w,
+            chip_mid + p(9.0),
+        ];
+        let card_h = g.row3.1 + p(PAD_Y) - top_space;
+        (card_w, card_h)
+    }
+
     /// Vertical offset of the card's top edge inside the window, in pixels.
     pub fn card_top(&self) -> i32 {
         self.geom.card[1].round() as i32
@@ -730,29 +1055,31 @@ impl Skin {
     }
 
     fn paint_card(&self, canvas: &mut Canvas) {
+        let c = self.palette();
         let s = self.scale;
         let p = |v: f32| v * s;
         let [l, t, r, b] = self.geom.card;
         for spread in (1..=10).rev() {
-            let a = (11 - spread) as f32 * 0.0019;
+            let a = (11 - spread) as f32 * c.shadow_alpha;
             let e = p(spread as f32 * 0.65);
             canvas.round(
                 [l - e, t + p(3.0) - e, r + e, b + p(3.0) + e],
                 p(14.0) + e,
-                SHADOW,
+                c.shadow,
                 a,
             );
         }
         canvas.round(
             [l - p(1.0), t - p(1.0), r + p(1.0), b + p(1.0)],
             p(15.0),
-            EDGE,
+            c.edge,
             1.0,
         );
-        canvas.round([l, t, r, b], p(14.0), PAPER, 1.0);
+        canvas.round([l, t, r, b], p(14.0), c.paper, 1.0);
     }
 
     fn paint_base(&self, raster: &mut dyn TextRaster, title: &str) -> Canvas {
+        let c = self.palette();
         let s = self.scale;
         let p = |v: f32| v * s;
         let px = |v: f32| (v * s).round() as i32;
@@ -774,7 +1101,7 @@ impl Skin {
                     (title_top + p(TITLE_H)) as i32,
                 ],
                 px(TITLE_PX),
-                INK,
+                c.ink,
                 true,
                 false,
             );
@@ -784,17 +1111,25 @@ impl Skin {
                 &g.subtitle,
                 [left, sub_top as i32, right, (sub_top + p(SUB_H)) as i32],
                 px(HINT_PX),
-                if self.error_hint { NOTICE } else { INK_SOFT },
+                if self.error_hint {
+                    c.notice
+                } else {
+                    c.ink_soft
+                },
                 false,
                 false,
             );
+            return canvas;
+        }
+        if self.selection.is_some() {
+            self.paint_selection(raster, &mut canvas, title);
             return canvas;
         }
         let translate = self.input_mode == InputMode::Translate;
         canvas.round(
             g.chip,
             p(6.0),
-            if translate { CHIP_TR } else { CHIP_ZH },
+            if translate { c.chip_tr } else { c.chip_zh },
             1.0,
         );
         let [cl, ct, cr, cb] = g.chip;
@@ -803,7 +1138,7 @@ impl Skin {
             g.chip_text,
             [cl as i32, ct as i32, cr as i32, cb as i32],
             px(CHIP_PX),
-            if translate { ACCENT } else { INK_SOFT },
+            if translate { c.accent } else { c.ink_soft },
             false,
             true,
         );
@@ -817,10 +1152,135 @@ impl Skin {
                 g.row1.1 as i32,
             ],
             px(PREEDIT_PX),
-            INK_SOFT,
+            c.ink_soft,
             false,
             false,
         );
+        if !self.hint_row() {
+            return canvas;
+        }
+        canvas.round(
+            [
+                l + p(PAD_X),
+                g.row3.0 - p(1.5),
+                r - p(PAD_X),
+                g.row3.0 - p(0.5),
+            ],
+            p(0.5),
+            c.edge,
+            0.7,
+        );
+        raster.draw(
+            &mut canvas,
+            &g.hint,
+            [left, g.row3.0 as i32, right, g.row3.1 as i32],
+            px(HINT_PX),
+            if self.status.is_empty() {
+                c.ink_faint
+            } else {
+                c.notice
+            },
+            false,
+            false,
+        );
+        canvas
+    }
+
+    fn paint_selection(&self, raster: &mut dyn TextRaster, canvas: &mut Canvas, title: &str) {
+        let c = self.palette();
+        let s = self.scale;
+        let p = |v: f32| v * s;
+        let px = |v: f32| (v * s).round() as i32;
+        let g = &self.geom;
+        let Some(view) = self.selection.as_ref() else {
+            return;
+        };
+        let [l, _, r, _] = g.card;
+        let left = (l + p(PAD_X)) as i32;
+        let right = (r - p(PAD_X)) as i32;
+        canvas.round(g.chip, p(6.0), c.chip_tr, 1.0);
+        let [cl, ct, cr, cb] = g.chip;
+        raster.draw(
+            canvas,
+            g.chip_text,
+            [cl as i32, ct as i32, cr as i32, cb as i32],
+            px(CHIP_PX),
+            c.accent,
+            false,
+            true,
+        );
+        raster.draw(
+            canvas,
+            &g.preedit,
+            [
+                (cr + p(8.0)) as i32,
+                g.row1.0 as i32,
+                right,
+                g.row1.1 as i32,
+            ],
+            px(PREEDIT_PX),
+            c.ink_faint,
+            false,
+            false,
+        );
+        if view.pending() {
+            raster.draw(
+                canvas,
+                title,
+                [left, g.row2.0 as i32, right, g.row2.1 as i32],
+                px(RESULT_PX),
+                c.ink_soft,
+                false,
+                false,
+            );
+        } else {
+            let color = if view.error.is_some() {
+                c.notice
+            } else {
+                c.ink
+            };
+            for (index, line) in g.lines.iter().enumerate() {
+                let top = g.row2.0 + p(RESULT_LINE_H) * index as f32;
+                raster.draw(
+                    canvas,
+                    line,
+                    [left, top as i32, right, (top + p(RESULT_LINE_H)) as i32],
+                    px(RESULT_PX),
+                    color,
+                    false,
+                    false,
+                );
+            }
+        }
+        canvas.round(
+            [
+                l + p(PAD_X),
+                g.row3.0 - p(1.5),
+                r - p(PAD_X),
+                g.row3.0 - p(0.5),
+            ],
+            p(0.5),
+            c.edge,
+            0.7,
+        );
+        raster.draw(
+            canvas,
+            &g.hint,
+            [left, g.row3.0 as i32, right, g.row3.1 as i32],
+            px(HINT_PX),
+            c.ink_faint,
+            false,
+            false,
+        );
+    }
+
+    fn paint_candidates(&self, raster: &mut dyn TextRaster) -> Canvas {
+        let c = self.palette();
+        let s = self.scale;
+        let p = |v: f32| v * s;
+        let px = |v: f32| (v * s).round() as i32;
+        let g = &self.geom;
+        let mut canvas = Canvas::new(g.width, g.height);
         if let Some(arrows) = g.arrows_left {
             let half = p(ARROWS_W) * 0.5;
             for (index, (glyph, enabled)) in [("‹", self.has_prev_page), ("›", self.has_next_page)]
@@ -838,45 +1298,12 @@ impl Skin {
                         g.row2.1 as i32,
                     ],
                     px(CAND_PX),
-                    if enabled { INK_SOFT } else { EDGE },
+                    if enabled { c.ink_soft } else { c.edge },
                     false,
                     true,
                 );
             }
         }
-        canvas.round(
-            [
-                l + p(PAD_X),
-                g.row3.0 - p(1.5),
-                r - p(PAD_X),
-                g.row3.0 - p(0.5),
-            ],
-            p(0.5),
-            EDGE,
-            0.7,
-        );
-        raster.draw(
-            &mut canvas,
-            &g.hint,
-            [left, g.row3.0 as i32, right, g.row3.1 as i32],
-            px(HINT_PX),
-            if self.status.is_empty() {
-                INK_FAINT
-            } else {
-                NOTICE
-            },
-            false,
-            false,
-        );
-        canvas
-    }
-
-    fn paint_candidates(&self, raster: &mut dyn TextRaster) -> Canvas {
-        let s = self.scale;
-        let p = |v: f32| v * s;
-        let px = |v: f32| (v * s).round() as i32;
-        let g = &self.geom;
-        let mut canvas = Canvas::new(g.width, g.height);
         let highlighted = self.highlighted.min(g.cells.len().saturating_sub(1));
         for (index, cell) in g.cells.iter().enumerate() {
             let selected = index == highlighted;
@@ -891,7 +1318,7 @@ impl Skin {
                     g.row2.1 as i32,
                 ],
                 px(LABEL_PX),
-                if selected { ACCENT } else { INK_FAINT },
+                if selected { c.accent } else { c.ink_faint },
                 false,
                 false,
             );
@@ -906,7 +1333,7 @@ impl Skin {
                     g.row2.1 as i32,
                 ],
                 px(CAND_PX),
-                if selected { ACCENT } else { INK },
+                if selected { c.accent } else { c.ink },
                 false,
                 false,
             );
@@ -943,12 +1370,19 @@ impl Skin {
     /// One frame. Text layers are rebuilt only when content or title changes;
     /// per frame only the highlight pill and the mascot are composited.
     pub fn paint(&mut self, raster: &mut dyn TextRaster) -> Canvas {
+        let c = self.palette();
         let s = self.scale;
         let p = |v: f32| v * s;
         let fade = self.fade();
         let elapsed = self.since.elapsed().as_secs_f32();
         let compact = self.geom.compact;
-        let title = if compact { self.title() } else { String::new() };
+        // The compact badge title and a pending selection both show a live
+        // "本地翻译中 · Ns" counter; the base layer is repainted when it changes.
+        let title = if compact || self.selection_pending() {
+            self.title()
+        } else {
+            String::new()
+        };
         if self
             .layer_a
             .as_ref()
@@ -981,6 +1415,30 @@ impl Skin {
             } else {
                 target
             };
+            // Pointer hover: a quiet pill under a non-selected candidate or arrow.
+            let hover_rect = match self.hovered {
+                Some(Hit::Candidate(index)) if index < cells.len() && index as f32 != target => {
+                    Some((cells[index].left, cells[index].width))
+                }
+                Some(hit @ (Hit::PrevPage | Hit::NextPage)) => self.geom.arrows_left.map(|a| {
+                    let half = p(ARROWS_W) * 0.5;
+                    (if hit == Hit::PrevPage { a } else { a + half }, half)
+                }),
+                _ => None,
+            };
+            if let Some((left, width)) = hover_rect {
+                canvas.round(
+                    [
+                        left,
+                        self.geom.row2.0 + p(2.0),
+                        left + width,
+                        self.geom.row2.1 - p(2.0),
+                    ],
+                    p(9.0),
+                    c.hover,
+                    1.0,
+                );
+            }
             let i = self.highlight_position.floor() as usize;
             let j = (i + 1).min(cells.len() - 1);
             let f = self.highlight_position - i as f32;
@@ -999,7 +1457,7 @@ impl Skin {
                     self.geom.row2.1 - p(2.0),
                 ],
                 p(9.0),
-                PILL,
+                c.pill,
                 breathe,
             );
             if let Some((_, layer)) = &self.layer_b {
@@ -1062,6 +1520,7 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
     let mut skin = Skin::new(Preferences {
         animations: false,
         mascot: true,
+        hints: true,
     });
     skin.scale = scale.clamp(0.75, 4.0);
     match scenario {
@@ -1091,6 +1550,34 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.since = Instant::now() - std::time::Duration::from_secs(3);
         }
         "success" => skin.mood = Mood::Success,
+        "selection" | "selection-dark" => {
+            skin.dark = scenario.ends_with("dark");
+            skin.selection = Some(SelectionView {
+                source: "请把会议纪要整理好，明天上午发给全组同事确认。".into(),
+                to_chinese: false,
+                result: Some(
+                    "Please tidy up the meeting minutes and send them to everyone on the team for confirmation tomorrow morning."
+                        .into(),
+                ),
+                error: None,
+            });
+        }
+        "selection-pending" => {
+            skin.mood = Mood::Thinking;
+            skin.since = Instant::now() - std::time::Duration::from_secs(2);
+            skin.selection = Some(SelectionView {
+                source: "The build is green; ship it after lunch.".into(),
+                to_chinese: true,
+                ..Default::default()
+            });
+        }
+        "selection-error" => {
+            skin.selection = Some(SelectionView {
+                source: "明天见".into(),
+                error: Some("本机 Ollama 未启动：请运行 ollama serve 后重试".into()),
+                ..Default::default()
+            });
+        }
         "translate" => {
             skin.input_mode = InputMode::Translate;
             skin.text = "我稍后把文件发给你shi jie".into();
@@ -1121,6 +1608,9 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.has_next_page = true;
         }
         _ => {
+            skin.dark = scenario == "dark";
+            skin.hovered = (scenario == "dark").then_some(Hit::Candidate(2));
+            skin.prefs.hints = scenario != "minimal";
             skin.text = "ni hao".into();
             skin.candidates = vec![
                 "你好".into(),
@@ -1160,6 +1650,82 @@ mod tests {
             _: bool,
         ) {
         }
+    }
+    #[test]
+    fn wrap_breaks_english_at_spaces_and_chinese_anywhere() {
+        // Mono: ASCII = px/2, so 10 px text gives 5 px per letter.
+        let lines = wrap(&mut Mono, "send the notes today", 10, 50.0, 4);
+        assert_eq!(lines, ["send the", "notes", "today"]);
+        let lines = wrap(&mut Mono, "会议纪要整理好", 10, 30.0, 4);
+        assert_eq!(lines, ["会议纪", "要整理", "好"]);
+        let lines = wrap(&mut Mono, "https://example.com/very/long", 10, 50.0, 8);
+        assert!(lines.iter().all(|l| Mono.measure(l, 10, false) <= 50));
+        assert_eq!(lines.concat(), "https://example.com/very/long");
+    }
+    #[test]
+    fn wrap_cuts_to_the_line_limit_with_an_ellipsis() {
+        let lines = wrap(&mut Mono, &"word ".repeat(40), 10, 50.0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('…'));
+        assert!(lines.iter().all(|l| Mono.measure(l, 10, false) <= 50));
+    }
+    #[test]
+    fn pointer_hits_candidates_and_only_enabled_arrows() {
+        let mut skin = preview_skin("candidate", 1.0);
+        skin.prefs.mascot = false;
+        skin.layout(&mut Mono, 1920);
+        let g = skin.geom.clone();
+        let y = ((g.row2.0 + g.row2.1) * 0.5) as i32;
+        for (index, cell) in g.cells.iter().enumerate() {
+            let x = (cell.left + cell.width * 0.5) as i32;
+            assert_eq!(skin.hit_test(x, y), Hit::Candidate(index));
+        }
+        let arrows = g.arrows_left.unwrap();
+        let half = ARROWS_W * 0.5;
+        assert_eq!(
+            skin.hit_test((arrows + half * 1.5) as i32, y),
+            Hit::NextPage
+        );
+        // No previous page: the "‹" area is inert.
+        assert_eq!(skin.hit_test((arrows + half * 0.5) as i32, y), Hit::Panel);
+        assert_eq!(skin.hit_test(0, 0), Hit::Outside);
+        assert!(skin.set_hover(Hit::Candidate(1)));
+        assert!(!skin.set_hover(Hit::Candidate(1)));
+        assert!(skin.set_hover(Hit::Panel));
+        assert_eq!(skin.hovered, None);
+    }
+    #[test]
+    fn selection_card_grows_with_the_result_and_offers_replace() {
+        let mut pending = preview_skin("selection-pending", 1.0);
+        assert!(!pending.compact());
+        let (_, pending_h) = pending.layout(&mut Mono, 1920);
+        assert_eq!(pending.selection_hint(), "Esc 停止");
+        let mut done = preview_skin("selection", 1.0);
+        let (done_w, done_h) = done.layout(&mut Mono, 1920);
+        assert!(done.geom.lines.len() > 1, "long English wraps");
+        assert!(done_h > pending_h);
+        assert!(done_w as f32 <= SELECTION_MAX_W + 2.0 * MARGIN + 1.0);
+        assert!(done.selection_hint().contains("Enter 替换"));
+        assert_eq!(done.hit_test(done_w / 2, done.card_top() + 4), Hit::Panel);
+    }
+    #[test]
+    fn hints_off_gives_a_two_row_strip_but_errors_still_show() {
+        let mut with = preview_skin("candidate", 1.0);
+        let (_, with_h) = with.layout(&mut Mono, 1920);
+        let mut without = preview_skin("candidate", 1.0);
+        without.prefs.hints = false;
+        let (_, without_h) = without.layout(&mut Mono, 1920);
+        assert!(without_h < with_h);
+        without.status = "拼音服务中断 · Enter 按字母上屏 · Esc 取消".into();
+        assert_eq!(without.layout(&mut Mono, 1920).1, with_h);
+    }
+    #[test]
+    fn dark_mode_swaps_the_whole_palette() {
+        let light = preview_skin("candidate", 1.0);
+        let dark = preview_skin("dark", 1.0);
+        assert_eq!(*light.palette(), LIGHT);
+        assert_eq!(*dark.palette(), DARK);
+        assert!(DARK.paper.iter().sum::<u8>() < LIGHT.paper.iter().map(|v| v / 3).sum::<u8>());
     }
     #[test]
     fn premultiplied_over_and_composite() {
