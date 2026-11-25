@@ -6,10 +6,11 @@ mod display_attributes;
 mod input_mode;
 mod keymap;
 mod rime_bridge;
+mod selection;
 mod translation;
 use rime_bridge::Engine;
 
-use candidate_ui::{CandidateUi, InputMode};
+use candidate_ui::{CandidateUi, InputMode, UiAction};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -196,6 +197,8 @@ struct State {
     published_mode: Option<input_mode::NormalInputMode>,
     normal_shortcut_latched: bool,
     preserved_normal: bool,
+    /// Ctrl+Alt+T "translate selected text" card, independent of composition.
+    selection: Option<selection::SelectionJob>,
 }
 impl State {
     fn new() -> Self {
@@ -231,6 +234,7 @@ impl State {
             published_mode: None,
             normal_shortcut_latched: false,
             preserved_normal: false,
+            selection: None,
         }
     }
     fn draft(&self) -> String {
@@ -251,6 +255,7 @@ impl State {
         self.highlighted = 0;
         self.has_prev_page = false;
         self.has_next_page = false;
+        self.selection = None;
         self.ui.hide();
         if let Some(engine) = self.engine.as_mut() {
             engine.clear();
@@ -299,7 +304,7 @@ fn create_message_window() -> windows_sys::Win32::Foundation::HWND {
         }
         if *CLASS.get_or_init(|| {
             let mut wc: WNDCLASSW = std::mem::zeroed();
-            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.lpfnWndProc = Some(message_proc);
             wc.hInstance = module;
             wc.lpszClassName = class.as_ptr();
             RegisterClassW(&wc)
@@ -323,6 +328,60 @@ fn create_message_window() -> windows_sys::Win32::Foundation::HWND {
         )
     }
 }
+/// Clicks on the candidate card arrive here as posted messages, so they are
+/// handled outside any key event or RefCell borrow, like a timer tick.
+unsafe extern "system" fn message_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if msg != candidate_ui::WM_CLAY_UI {
+        return windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+            hwnd, msg, wparam, lparam,
+        );
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = TIMERS.with(|timers| {
+            timers
+                .borrow()
+                .get(&(hwnd as usize))
+                .and_then(Weak::upgrade)
+        });
+        if let (Some(state), Some(action)) = (state, UiAction::decode(wparam, lparam)) {
+            on_ui_action(&state, action);
+        }
+    }));
+    0
+}
+fn on_ui_action(state: &Rc<RefCell<State>>, action: UiAction) {
+    if action == UiAction::Accept {
+        let _ = selection::accept(state);
+        return;
+    }
+    let context = {
+        let Ok(s) = state.try_borrow() else {
+            return;
+        };
+        if !s.active || s.busy || s.engine.is_none() || s.draft().is_empty() {
+            return;
+        }
+        match s.context.clone() {
+            Some(context) if focused(&s, &context) => context,
+            _ => return,
+        }
+    };
+    // Same keys a keyboard user would press: digits select on the current page
+    // (Rime select_keys), Page_Up/Page_Down turn pages.
+    let key = match action {
+        UiAction::Candidate(index) => 0x31 + index as u32,
+        UiAction::PrevPage => 0xff55,
+        UiAction::NextPage => 0xff56,
+        UiAction::Accept => return,
+    };
+    diagnostics::event("candidate_clicked", &format!("{action:?}"));
+    let _ = feed_key(state, &context, Some((key, 0)));
+}
 unsafe extern "system" fn timer_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     _msg: u32,
@@ -344,6 +403,9 @@ unsafe extern "system" fn timer_proc(
             s.worker.poll()
         };
         if let Some((generation, result)) = result {
+            if selection::on_result(&state, generation, &result) {
+                return;
+            }
             let context = {
                 let Ok(mut s) = state.try_borrow_mut() else {
                     return;
@@ -549,6 +611,10 @@ fn capture_key(
         && (is_toggle_shortcut(key, ctrl, alt, shift)
             || normal_toggle_shortcut(key, ctrl, alt, shift, win))
     {
+        return true;
+    }
+    // Translate selected text works in every mode, but not mid-composition.
+    if !win && !has_draft && !busy && selection::is_shortcut(key, ctrl, alt, shift) {
         return true;
     }
     if mode == Mode::English || !engine_ready {
@@ -1026,7 +1092,7 @@ impl EditSession_Impl {
                 if self.kind == EditKind::Finish {
                     if let Ok(mut s) = self.state.try_borrow_mut() {
                         if s.composition.is_none() && s.draft().is_empty() {
-                            s.ui.flash_success();
+                            s.ui.flash_success("英文已上屏");
                         }
                     }
                 }
@@ -1096,6 +1162,9 @@ impl ThreadEvents {
                     return;
                 };
                 s.context.as_ref().is_some_and(|ctx| !focused(&s, ctx))
+                    || s.selection
+                        .as_ref()
+                        .is_some_and(|job| !focused(&s, job.context()))
             };
             if cancel {
                 if let Ok(mut s) = state.try_borrow_mut() {
@@ -1179,6 +1248,7 @@ impl ITfTextInputProcessor_Impl for ClayTip_Impl {
                 s.preserved_normal,
             );
             s.message_window = std::ptr::null_mut();
+            s.ui.set_owner(std::ptr::null_mut());
             s.manager = None;
             s.timer = 0;
             s.engine = None;
@@ -1324,6 +1394,7 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
         if !window.is_null() && unsafe { SetTimer(window, 1, 60, Some(timer_proc)) } != 0 {
             s.message_window = window;
             s.timer = window as usize;
+            s.ui.set_owner(window);
         } else {
             if !window.is_null() {
                 unsafe {
@@ -1373,6 +1444,58 @@ fn commit_raw_input(s: &mut State) {
             engine.clear();
         }
     }
+}
+/// Apply one Rime key to the composition (`None`: Backspace over confirmed
+/// Chinese) and update the document. Keyboard and candidate clicks share it.
+fn feed_key(state: &Rc<RefCell<State>>, ctx: &ITfContext, key: Option<(u32, u32)>) -> Result<()> {
+    let Ok(mut s) = state.try_borrow_mut() else {
+        return Ok(());
+    };
+    if let Some((key, mask)) = key {
+        let fresh = s.draft().is_empty();
+        let Some(engine) = s.engine.as_mut() else {
+            return Ok(());
+        };
+        let output = if fresh {
+            engine.key_fresh(key, mask)
+        } else {
+            engine.key(key, mask)
+        };
+        match output {
+            Ok(out) => s.apply(out),
+            Err(e) => {
+                diagnostics::event("rime_key_failed", &e);
+                if s.draft().is_empty() {
+                    // key_fresh already retried once on a fresh session; this is
+                    // a host that is not running. Later keys retry by themselves.
+                    s.status = e;
+                    let mode = s.mode.ui();
+                    s.ui.set_input_mode(mode);
+                    s.ui.flash_error("拼音服务未就绪", "稍后自动重试 · Shift 切到英文");
+                } else {
+                    // Mid-composition the key may or may not have reached Rime,
+                    // so it is never replayed. Enter still outputs the letters.
+                    s.status = "拼音服务中断 · Enter 按字母上屏 · Esc 取消".into();
+                    s.render();
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        s.sentence.pop();
+    }
+    s.generation = s.generation.wrapping_add(1);
+    // Normal composing: the candidate bar shows mode-specific key hints.
+    s.status.clear();
+    let kind = if s.mode == Mode::Chinese && !s.sentence.is_empty() {
+        s.busy = true;
+        EditKind::CommitChinese
+    } else {
+        EditKind::Update
+    };
+    let draft = s.draft();
+    drop(s);
+    request_edit(state, ctx, draft, kind)
 }
 fn confirm_all_candidates(s: &mut State) -> bool {
     if s.preedit.is_empty() {
@@ -1490,6 +1613,18 @@ fn test_key_up(
     )
 }
 fn can_eat(state: &Rc<RefCell<State>>, context: &Ref<'_, ITfContext>, key: usize) -> bool {
+    let (ctrl, alt, shift) = modifiers();
+    let card_key = state
+        .try_borrow()
+        .ok()
+        .and_then(|s| selection::pending_key(&s, key, ctrl, alt, shift));
+    match card_key {
+        Some(selection::SelectionKey::Ignore) => return false,
+        // Typing on closes the card; the key then behaves as usual.
+        Some(selection::SelectionKey::Dismiss) => selection::close(state),
+        Some(_) => return context.as_ref().is_some_and(context_keyboard_allowed),
+        None => (),
+    }
     let Ok(s) = state.try_borrow() else {
         return false;
     };
@@ -1505,7 +1640,6 @@ fn can_eat(state: &Rc<RefCell<State>>, context: &Ref<'_, ITfContext>, key: usize
     if key == 27 && s.mode != Mode::English && s.engine.as_ref().is_some_and(Engine::needs_reset) {
         return true;
     }
-    let (ctrl, alt, shift) = modifiers();
     capture_key(
         s.mode,
         s.engine.is_some(),
@@ -1542,6 +1676,36 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
         }
         let ctx = context.as_ref().unwrap().clone();
         let (ctrl, alt, shift) = modifiers();
+        let card_key = self
+            .state
+            .try_borrow()
+            .ok()
+            .and_then(|s| selection::pending_key(&s, w.0, ctrl, alt, shift));
+        match card_key {
+            Some(selection::SelectionKey::Accept) => {
+                selection::accept(&self.state)?;
+                return Ok(true.into());
+            }
+            Some(selection::SelectionKey::Copy) => {
+                selection::copy_result(&self.state);
+                return Ok(true.into());
+            }
+            Some(selection::SelectionKey::Close) => {
+                selection::close(&self.state);
+                return Ok(true.into());
+            }
+            Some(selection::SelectionKey::Retry) => {
+                selection::start(&self.state, &ctx)?;
+                return Ok(true.into());
+            }
+            _ => (),
+        }
+        if selection::is_shortcut(w.0, ctrl, alt, shift) && !win_held() {
+            if (l.0 as usize) & (1 << 30) == 0 {
+                selection::start(&self.state, &ctx)?;
+            }
+            return Ok(true.into());
+        }
         if normal_toggle_shortcut(w.0, ctrl, alt, shift, win_held()) {
             let switch = {
                 let Ok(mut s) = self.state.try_borrow_mut() else {
@@ -1677,53 +1841,16 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             request_edit(&self.state, &ctx, draft, kind)?;
             return Ok(true.into());
         }
-        if w.0 == 8 && s.preedit.is_empty() {
-            s.sentence.pop();
+        let key = if w.0 == 8 && s.preedit.is_empty() {
+            None
         } else {
             let Some(key) = keymap::rime_key(w.0, shift) else {
                 return Ok(false.into());
             };
-            let mask = if shift { 1 } else { 0 };
-            let fresh = s.draft().is_empty();
-            let engine = s.engine.as_mut().unwrap();
-            let output = if fresh {
-                engine.key_fresh(key, mask)
-            } else {
-                engine.key(key, mask)
-            };
-            match output {
-                Ok(out) => s.apply(out),
-                Err(e) => {
-                    diagnostics::event("rime_key_failed", &e);
-                    if s.draft().is_empty() {
-                        // key_fresh already retried once on a fresh session; this is
-                        // a host that is not running. Later keys retry by themselves.
-                        s.status = e;
-                        let mode = s.mode.ui();
-                        s.ui.set_input_mode(mode);
-                        s.ui.flash_error("拼音服务未就绪", "稍后自动重试 · Shift 切到英文");
-                    } else {
-                        // Mid-composition the key may or may not have reached Rime,
-                        // so it is never replayed. Enter still outputs the letters.
-                        s.status = "拼音服务中断 · Enter 按字母上屏 · Esc 取消".into();
-                        s.render();
-                    }
-                    return Ok(true.into());
-                }
-            }
-        }
-        s.generation = s.generation.wrapping_add(1);
-        // Normal composing: the candidate bar shows mode-specific key hints.
-        s.status.clear();
-        let kind = if s.mode == Mode::Chinese && !s.sentence.is_empty() {
-            s.busy = true;
-            EditKind::CommitChinese
-        } else {
-            EditKind::Update
+            Some((key, if shift { 1 } else { 0 }))
         };
-        let draft = s.draft();
         drop(s);
-        request_edit(&self.state, &ctx, draft, kind)?;
+        feed_key(&self.state, &ctx, key)?;
         Ok(true.into())
     }
     fn OnKeyUp(&self, context: Ref<'_, ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
@@ -2132,14 +2259,43 @@ mod interaction_tests {
         assert!(captured(Mode::Translate, true, 13, true, false));
         assert!(!captured(Mode::Chinese, false, 13, true, false));
         assert!(!captured(Mode::English, true, 13, true, false));
-        for key in [0x41, 0x43, 0x56, 32, 8] {
+        // Ctrl+A/C/V/Backspace stay the application's. (Ctrl+Space is not in
+        // this list: it is the 中/英 toggle and is always taken.)
+        for key in [0x41, 0x43, 0x56, 8] {
             assert!(
                 !captured(Mode::Chinese, true, key, true, false),
                 "Ctrl+{key}"
             );
         }
+        assert!(captured(Mode::Chinese, true, 32, true, false));
         assert_eq!(confirms_as(Mode::Translate, true), EditKind::Translate);
         assert_eq!(confirms_as(Mode::Translate, false), EditKind::CommitChinese);
+    }
+    #[test]
+    fn translate_selection_shortcut_works_in_every_mode_but_not_mid_composition() {
+        for mode in [Mode::Chinese, Mode::English, Mode::Translate] {
+            assert!(capture_key(
+                mode, true, false, false, 0x54, true, true, false, false
+            ));
+            // Even without a pinyin engine (English-only fallback).
+            assert!(capture_key(
+                mode, false, false, false, 0x54, true, true, false, false
+            ));
+            // Composing or committing: Ctrl+Alt+T stays the application's.
+            assert!(!capture_key(
+                mode, true, false, true, 0x54, true, true, false, false
+            ));
+            assert!(!capture_key(
+                mode, true, true, false, 0x54, true, true, false, false
+            ));
+            // Win held, or plain Ctrl+T (new tab), is never taken.
+            assert!(!capture_key(
+                mode, true, false, false, 0x54, true, true, false, true
+            ));
+            assert!(!capture_key(
+                mode, true, false, false, 0x54, true, false, false, false
+            ));
+        }
     }
     #[test]
     fn chinese_mode_emits_chinese_punctuation_without_a_draft() {

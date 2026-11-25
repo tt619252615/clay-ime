@@ -35,11 +35,25 @@ impl TranslationWorker {
         }
     }
     pub fn start(&mut self, generation: u64, text: String) -> Result<(), String> {
+        self.start_to(generation, text, false)
+    }
+    /// `to_chinese`: selected English -> Chinese; otherwise Chinese -> English.
+    pub fn start_to(
+        &mut self,
+        generation: u64,
+        text: String,
+        to_chinese: bool,
+    ) -> Result<(), String> {
         let worker = Self::worker_path()?;
         self.warmed = Some(Instant::now());
+        let target = if to_chinese {
+            clay_translation_client::Target::Chinese
+        } else {
+            clay_translation_client::Target::English
+        };
         self.pending = Some((
             generation,
-            clay_translation_client::start(worker, generation, text),
+            clay_translation_client::start_to(worker, generation, text, target),
         ));
         Ok(())
     }

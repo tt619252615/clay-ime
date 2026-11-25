@@ -14,6 +14,18 @@ Rust 编写的 Windows x64 TSF 输入法开发版。它注册为真正的系统�
 | Ctrl+Enter（有拼音或草稿时） | 把当前整句转成中文并本机翻译，英文直接上屏；普通中文模式下也可用（一次性翻译） |
 | Ctrl+Alt+E | 进入/退出临时翻译输入：可分多段选词累积较长中文草稿，再 Ctrl+Enter 翻译；进入时后台预热模型 |
 | Esc | 翻译进行中：停止翻译并保留中文草稿；否则取消本次组合 |
+| 鼠标 | 点击候选直接选词；点击 ‹ › 或滚轮翻页；悬停有高亮。候选条不抢焦点 |
+| - / =、PageUp / PageDown | 候选翻页 |
+
+## 选中翻译（Ctrl+Alt+T）
+
+与拼音输入无关的独立操作，中、英文模式都可用：
+
+1. 在任意可编辑的地方选中一段文字（最多 2000 字）。
+2. 按 **Ctrl+Alt+T**：卡片出现在选区下方，显示原文与“本地翻译中 · N 秒”。以中文为主的文字译成英文，以英文为主的译成中文。
+3. 结果出来后：**Enter** 或点击卡片 → 用译文替换选中文字（可 Ctrl+Z 撤销）；**Ctrl+C** → 只复制译文；**Esc** → 关闭。继续打字会关闭卡片，按键照常输入。
+
+确认前不改动文档。如果选区或其中的文字在等待期间变了，不会替换，只提示重新选中。密码框和私密输入框不会读取。
 
 没有正在输入的内容时，Enter、空格、退格等按键始终交给应用。组合进行中如果用户点击别处/光标被移走，已输入内容按“中文 + 未转换拼音字母”原样保留，不会被删除；翻译结果返回时光标已移走，也只写回原组合位置。
 
@@ -26,7 +38,7 @@ Rust 编写的 Windows x64 TSF 输入法开发版。它注册为真正的系统�
 - `native-tip`：Rust COM/TSF DLL，拥有组合范围、键事件、显示属性及透明候选条。
 - `rime-host` + `rime-client`：当前用户专用本地管道，单个host统一打开学习词库，每个应用连接拥有独立Rime session。TIP不在应用进程里加载librime，避免跨应用LevelDB独占锁冲突。
 - `rime-engine`：官方librime窄C ABI；安装工具预部署简体全拼词库。
-- `translation-worker` + `translation-client`：独立进程通过私有stdin/stdout调用本机Ollama，输入线程不等待模型推理；可取消、限长、超时，不覆盖剪贴板。
+- `translation-worker` + `translation-client`：独立进程通过私有stdin/stdout调用本机Ollama，输入线程不等待模型推理；可取消、限长、超时；只有选中翻译时按 Ctrl+C 才写剪贴板。
 - `registrar`：显式系统注册、启用、卸载、COM探测、版本化DLL指针切换及回滚。
 
 复用本机 `kaelri/hy-mt2:1.8b-q4_K_M`，只访问 `127.0.0.1:11434`，禁用代理和重定向。默认中文/英文均不发翻译请求。正常GUI不保存翻译历史；Rime会在 `%LOCALAPPDATA%/ClayIME/rime` 保存配置、缓存和用户词频，这是预期的本地学习数据。
@@ -38,8 +50,11 @@ Rust 编写的 Windows x64 TSF 输入法开发版。它注册为真正的系统�
 角色PNG后台预热，不阻塞首个按键解码；隐藏时停止帧刷新，尊重系统减少动画。也可在 `%LOCALAPPDATA%/ClayIME/settings.json` 设置下列选项（新进程首次使用时读取）：
 
 ```json
-{"animations": false, "mascot": false}
+{"animations": false, "mascot": false, "hints": false, "theme": "auto"}
 ```
+
+- `hints: false`：去掉候选下方的按键提示行，变成更接近系统输入法的两行候选条（出错提示仍会显示）。
+- `theme`：`auto`（默认，跟随 Windows“应用模式”的深浅色）、`light` 或 `dark`。
 
 动画预览在 `assets/previews/english-mode-animation.gif`，透明源图与提示词说明在 `assets/README.md`。预览只验证皮肤，不证明系统输入链已通过。
 
