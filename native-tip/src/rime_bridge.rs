@@ -10,6 +10,24 @@ use std::{
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 const XK_RETURN: u32 = 0xff0d;
 
+fn broker_path(dll: &std::path::Path, compatible_version: Option<&str>) -> Result<PathBuf, String> {
+    let package = dll.parent().ok_or("输入法目录缺失")?;
+    let directory = if let Some(version) = compatible_version {
+        let segments: Vec<_> = version.split('.').collect();
+        if segments.len() != 3
+            || !segments.iter().all(|part| {
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err("无效的兼容拼音服务版本".into());
+        }
+        package.parent().ok_or("缺少兼容拼音服务目录")?.join(version)
+    } else {
+        package.to_owned()
+    };
+    Ok(directory.join("clay-rime-host.exe"))
+}
+
 pub(super) struct Engine {
     host: PathBuf,
     client: Option<RimeClient>,
@@ -74,10 +92,9 @@ impl Engine {
             return Err("输入法安装路径无效".into());
         }
         let dll = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-        let host = dll
-            .parent()
-            .ok_or("输入法目录缺失")?
-            .join("clay-rime-host.exe");
+        // Build-time opt-in for an independently verified, protocol-compatible
+        // sibling package. Server SID and exact executable path checks remain.
+        let host = broker_path(&dll, option_env!("CLAY_COMPATIBLE_BROKER_VERSION"))?;
         if !host.is_file() {
             return Err("缺少统一拼音服务 clay-rime-host.exe；请安装完整包（仍可英文输入）".into());
         }
@@ -230,6 +247,15 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn broker_path_uses_only_the_explicit_versioned_sibling() {
+        let dll = std::path::Path::new(r"C:\clay\0.2.6\clay_tip.dll");
+        assert_eq!(broker_path(dll, None).unwrap(), PathBuf::from(r"C:\clay\0.2.6\clay-rime-host.exe"));
+        assert_eq!(broker_path(dll, Some("0.2.2")).unwrap(), PathBuf::from(r"C:\clay\0.2.2\clay-rime-host.exe"));
+        for invalid in ["", "1.2", "1..2", "..\\0.2.2", "0.2.2\\foo", "1.2.3.4"] {
+            assert!(broker_path(dll, Some(invalid)).is_err());
+        }
+    }
     #[test]
     fn atomic_snapshot_preserves_commit_and_candidates() {
         let snapshot = Snapshot {
