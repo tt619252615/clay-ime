@@ -154,6 +154,9 @@ pub struct SelectionView {
     pub to_chinese: bool,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// Ctrl+Enter on just-typed Chinese (replaced automatically) rather than
+    /// a Ctrl+Alt+T selection (replaced on Enter).
+    pub run: bool,
 }
 impl SelectionView {
     pub fn pending(&self) -> bool {
@@ -753,7 +756,7 @@ impl Skin {
             match self.input_mode {
                 InputMode::Translate => "空格选词留在草稿 · Ctrl+Enter 翻译",
                 InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译",
-                InputMode::Chinese => "Ctrl+Enter 拼音译英 · 选中文字 Ctrl+Alt+T 翻译",
+                InputMode::Chinese => "打完中文 Ctrl+Enter 整句译英 · 选中文字 Ctrl+Alt+T",
             }
             .into()
         } else if self.mood == Mood::Thinking {
@@ -768,8 +771,11 @@ impl Skin {
     }
     fn selection_hint(&self) -> String {
         match &self.selection {
+            Some(view) if view.pending() && view.run => "Esc 停止，中文保留".into(),
             Some(view) if view.pending() => "Esc 停止".into(),
+            Some(view) if view.error.is_some() && view.run => "Ctrl+Enter 重试 · Esc 关闭".into(),
             Some(view) if view.error.is_some() => "Ctrl+Alt+T 重试 · Esc 关闭".into(),
+            Some(view) if view.run => "Esc 停止，中文保留".into(),
             _ => "Enter 替换选中文字 · Ctrl+C 复制 · Esc 关闭".into(),
         }
     }
@@ -783,9 +789,9 @@ impl Skin {
             }
             InputMode::Translate => "空格选词加入草稿 · Ctrl+Enter 译成英文".into(),
             _ if self.candidates.is_empty() => "Enter 上屏 · Esc 取消".into(),
-            _ if self.raw_preview.is_empty() => "空格选词 · F8 翻译草稿 · Ctrl+Enter 译英".into(),
+            _ if self.raw_preview.is_empty() => "空格选词 · Ctrl+Enter 整句译英".into(),
             _ => format!(
-                "F8 翻译草稿 · Ctrl+Enter 译英 · Enter 输出 {}",
+                "空格选词 · Ctrl+Enter 整句译英 · Enter 输出 {}",
                 shorten(&self.raw_preview, 14)
             ),
         }
@@ -1560,6 +1566,16 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
                         .into(),
                 ),
                 error: None,
+                run: false,
+            });
+        }
+        "run-pending" => {
+            skin.mood = Mood::Thinking;
+            skin.since = Instant::now() - std::time::Duration::from_secs(1);
+            skin.selection = Some(SelectionView {
+                source: "我稍后把会议纪要发给你，有问题随时找我。".into(),
+                run: true,
+                ..Default::default()
             });
         }
         "selection-pending" => {
@@ -1767,7 +1783,7 @@ mod tests {
     fn enter_hint_previews_the_raw_letters() {
         let skin = preview_skin("candidate", 1.0);
         assert!(skin.hint().contains("Enter 输出 nihao"));
-        assert!(skin.hint().contains("F8 翻译草稿"));
+        assert!(skin.hint().contains("Ctrl+Enter 整句译英"));
         let mut translate = preview_skin("translate", 1.0);
         assert!(translate.hint().contains("Ctrl+Enter 译成英文"));
         translate.status = "无法连接本机 Ollama".into();

@@ -35,6 +35,7 @@ fn main() {
             "selection",
             "selection-dark",
             "selection-pending",
+            "run-pending",
             "selection-error",
         ] {
             for scale in [1.0, 1.5, 2.0] {
@@ -71,6 +72,7 @@ fn main() {
                     to_chinese: true,
                     result: Some("午饭后发布。".into()),
                     error: None,
+                    run: false,
                 }),
                 _ => ui.flash_success("英文已上屏"),
             }
