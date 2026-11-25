@@ -4,6 +4,11 @@ foreach ($version in @($ExpectedOldVersion,$NewVersion)) {
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid package version' }
 }
 $package = Join-Path $PSScriptRoot "dist\native\$NewVersion"
+foreach ($version in @($ExpectedOldVersion,$NewVersion)) {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "dist\native\$version\BROKER-VERSION.txt")) {
+        throw 'Compatible TIP package: use switch-compatible-tip.ps1 or the registrar rollback snapshot. Do not replace the shared broker with this script.'
+    }
+}
 $registrar = Join-Path $package 'clay-registrar.exe'
 if (-not (Test-Path -LiteralPath $registrar)) { throw 'New immutable native package is missing' }
 $control = Join-Path $package 'clay-rime-control.exe'
