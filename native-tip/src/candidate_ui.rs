@@ -49,7 +49,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 /// %LOCALAPPDATA%\\ClayIME\\settings.json, read once per process.
-fn settings() -> Option<&'static serde_json::Value> {
+pub fn settings() -> Option<&'static serde_json::Value> {
     static SETTINGS: OnceLock<Option<serde_json::Value>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {

@@ -1,9 +1,17 @@
-//! "Translate selected text" (Ctrl+Alt+T): a separate operation from pinyin
-//! composition. Select text in any editable field, press the shortcut, read the
-//! result in the card, then Enter (or a click) replaces the selection, Ctrl+C
-//! copies it and Esc closes. Chinese is translated to English and English to
-//! Chinese. Nothing is written to the document before the user accepts, and
-//! nothing is written if the selection changed in the meantime.
+//! Translating text that is already in the document.
+//!
+//! * Typed run (Ctrl+Enter): the Chinese this IME just committed, contiguous in
+//!   the focused field, is remembered as a range. Ctrl+Enter (after committing
+//!   any pinyin still being composed) translates the whole run and replaces it
+//!   with English. No mode has to be entered first; Space/digit selection
+//!   commits as usual. The run ends at Enter, caret movement, a mode switch or
+//!   focus change.
+//! * Selection (Ctrl+Alt+T): select text, read the result in the card, then
+//!   Enter (or a click) replaces the selection, Ctrl+C copies it, Esc closes.
+//!   Chinese goes to English and English to Chinese.
+//!
+//! The Chinese stays in the document until the English replaces it in one
+//! edit, and nothing is replaced if that text changed in the meantime.
 use super::*;
 use candidate_ui::SelectionView;
 
@@ -12,7 +20,20 @@ const MAX_SELECTION: usize = 2000;
 /// TS_CHAR_EMBEDDED: an embedded object (image, table cell marker) in a range.
 const EMBEDDED: char = '\u{FFFC}';
 
+/// Chinese committed by this IME, contiguous, caret expected at its end.
+pub(super) struct RecentRun {
+    pub(super) context: ITfContext,
+    range: ITfRange,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobKind {
+    /// Ctrl+Alt+T: show the result, replace only when the user accepts.
+    Selection,
+    /// Ctrl+Enter on the typed run: replace as soon as the English arrives.
+    Run,
+}
 pub(super) struct SelectionJob {
+    kind: JobKind,
     context: ITfContext,
     range: ITfRange,
     /// Exact document text when the job started; must still match to replace.
@@ -21,6 +42,8 @@ pub(super) struct SelectionJob {
     source: String,
     line_break: &'static str,
     to_chinese: bool,
+    /// English follows English/ASCII text directly: insert a separating space.
+    lead_space: bool,
     generation: u64,
     result: Option<String>,
     error: Option<String>,
@@ -35,6 +58,13 @@ impl SelectionJob {
             to_chinese: self.to_chinese,
             result: self.result.clone(),
             error: self.error.clone(),
+            run: self.kind == JobKind::Run,
+        }
+    }
+    fn into_recent(self) -> RecentRun {
+        RecentRun {
+            context: self.context,
+            range: self.range,
         }
     }
 }
@@ -78,9 +108,69 @@ pub(super) fn pending_key(
     alt: bool,
     shift: bool,
 ) -> Option<SelectionKey> {
-    s.selection
-        .as_ref()
-        .map(|job| key_action(job.result.is_some(), key, ctrl, alt, shift))
+    // A typed-run result is applied automatically: Enter/Ctrl+C are not taken.
+    s.selection.as_ref().map(|job| {
+        key_action(
+            job.kind == JobKind::Selection && job.result.is_some(),
+            key,
+            ctrl,
+            alt,
+            shift,
+        )
+    })
+}
+
+/// Ctrl+Enter with nothing composed translates the typed run (normal Chinese
+/// mode only, and only while the run is still fresh).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn takes_ctrl_enter(
+    mode: Mode,
+    has_run: bool,
+    has_draft: bool,
+    busy: bool,
+    key: usize,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> bool {
+    mode == Mode::Chinese
+        && has_run
+        && !has_draft
+        && !busy
+        && key == 13
+        && ctrl
+        && !alt
+        && !shift
+        && !win
+}
+/// Keys the application handles without leaving the sentence: modifiers on
+/// their own, Backspace (the range shrinks with the text), and digits/space
+/// typed inline (明天3点; the next commit joins across them). Everything else
+/// the IME does not take (Enter, Tab, arrows, Home/End, shortcuts) ends the run.
+pub(super) fn key_keeps_run(key: usize, chord: bool) -> bool {
+    matches!(key, 8 | 16 | 17 | 18 | 20 | 91 | 92 | 160..=165)
+        || (!chord && matches!(key, 32 | 0x30..=0x39 | 0x60..=0x69 | 0x6E))
+}
+pub(super) fn note_key(state: &Rc<RefCell<State>>, key: usize, eaten: bool) {
+    let (ctrl, alt, _) = modifiers();
+    if !eaten && !key_keeps_run(key, ctrl || alt || win_held()) {
+        if let Ok(mut s) = state.try_borrow_mut() {
+            s.recent = None;
+        }
+    }
+}
+/// English directly after English/ASCII text gets a separating space.
+fn needs_lead_space(before: Option<char>, english: &str) -> bool {
+    before.is_some_and(|c| c.is_ascii_alphanumeric() || ".,;:!?)]}\"'".contains(c))
+        && english
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || "\"'([".contains(c))
+}
+fn has_chinese(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
 }
 
 /// Mostly Chinese text goes to English; anything else (English, code) to Chinese.
@@ -136,13 +226,209 @@ pub(super) fn start(state: &Rc<RefCell<State>>, context: &ITfContext) -> Result<
 }
 pub(super) fn close(state: &Rc<RefCell<State>>) {
     if let Ok(mut s) = state.try_borrow_mut() {
-        if s.selection.take().is_some() {
+        if let Some(job) = s.selection.take() {
             s.worker.cancel();
             s.generation = s.generation.wrapping_add(1);
             s.ui.hide();
             diagnostics::event("selection_closed", "");
+            // A stopped/failed typed-run translation keeps its Chinese and can
+            // be retried with Ctrl+Enter.
+            if job.kind == JobKind::Run {
+                s.recent = Some(job.into_recent());
+            }
         }
     }
+}
+/// Remember Chinese just committed by a composition (called inside the commit
+/// edit session, after the text is in place). Extends the run when the new
+/// text directly follows it; then optionally translates the whole run.
+pub(super) unsafe fn note_commit(
+    state: &Rc<RefCell<State>>,
+    context: &ITfContext,
+    ec: u32,
+    committed: &ITfRange,
+    ends_run: bool,
+    translate: bool,
+) {
+    {
+        let Ok(mut s) = state.try_borrow_mut() else {
+            return;
+        };
+        let previous = s.recent.take();
+        if ends_run {
+            return;
+        }
+        let Ok(range) = committed.Clone() else {
+            return;
+        };
+        // Text typed at either edge later is not part of this commit.
+        let _ = range.SetGravity(ec, TF_GRAVITY_FORWARD, TF_GRAVITY_BACKWARD);
+        let extended = previous.filter(|run| {
+            run.context.as_raw() == context.as_raw()
+                && joins(&run.range, &range, ec)
+                && run.range.ShiftEndToRange(ec, &range, TF_ANCHOR_END).is_ok()
+        });
+        s.recent = Some(extended.unwrap_or(RecentRun {
+            context: context.clone(),
+            range,
+        }));
+    }
+    if translate {
+        let _ = begin_run(state, context, ec);
+    }
+}
+/// The new commit continues the run: it starts where the run ends, or after a
+/// short single-line gap the app inserted directly (digits, spaces: 明天3点).
+unsafe fn joins(run: &ITfRange, next: &ITfRange, ec: u32) -> bool {
+    if run
+        .IsEqualEnd(ec, next, TF_ANCHOR_START)
+        .is_ok_and(|v| v.as_bool())
+    {
+        return true;
+    }
+    if !run
+        .CompareEnd(ec, next, TF_ANCHOR_START)
+        .is_ok_and(|order| order < 0)
+    {
+        return false;
+    }
+    let Ok(gap) = run.Clone() else {
+        return false;
+    };
+    if gap.Collapse(ec, TF_ANCHOR_END).is_err()
+        || gap.ShiftEndToRange(ec, next, TF_ANCHOR_START).is_err()
+    {
+        return false;
+    }
+    let mut buffer = [0u16; MAX_GAP + 1];
+    let mut len = 0u32;
+    if gap.GetText(ec, 0, &mut buffer, &mut len).is_err() {
+        return false;
+    }
+    inline_gap(&String::from_utf16_lossy(
+        &buffer[..(len as usize).min(buffer.len())],
+    ))
+}
+const MAX_GAP: usize = 32;
+/// Text typed straight into the app inside a Chinese sentence.
+fn inline_gap(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= MAX_GAP
+        && text.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+}
+/// Ctrl+Enter with nothing composed: translate the typed run.
+pub(super) fn translate_recent(state: &Rc<RefCell<State>>, context: &ITfContext) -> Result<()> {
+    {
+        let mut s = state.try_borrow_mut().map_err(|_| locked())?;
+        s.worker.cancel();
+        s.generation = s.generation.wrapping_add(1);
+        s.selection = None;
+    }
+    request(state, context, Step::Run)
+}
+/// Read the run (caret must still be at its end) and start translating it.
+unsafe fn begin_run(state: &Rc<RefCell<State>>, context: &ITfContext, ec: u32) -> Result<()> {
+    let run = {
+        let mut s = state.try_borrow_mut().map_err(|_| locked())?;
+        s.recent
+            .take()
+            .filter(|run| run.context.as_raw() == context.as_raw())
+    };
+    let Some(run) = run else {
+        return nothing_to_translate(state);
+    };
+    let at_end = current_selection(context, ec)?.is_some_and(|caret| {
+        caret.IsEmpty(ec).is_ok_and(|v| v.as_bool())
+            && caret
+                .IsEqualStart(ec, &run.range, TF_ANCHOR_END)
+                .is_ok_and(|v| v.as_bool())
+    });
+    if !at_end {
+        diagnostics::event("run_caret_moved", "");
+        if let Ok(mut s) = state.try_borrow_mut() {
+            s.ui.flash_error(
+                "光标已离开刚输入的中文",
+                "再按 Ctrl+Enter 交给应用 · 选中文字可 Ctrl+Alt+T",
+            );
+        }
+        return Ok(());
+    }
+    let raw = range_text(&run.range, ec)?;
+    if raw.encode_utf16().count() > MAX_SELECTION {
+        if let Ok(mut s) = state.try_borrow_mut() {
+            s.ui.flash_error(
+                "这段中文太长",
+                &format!("一次最多翻译 {MAX_SELECTION} 字；选中一部分后 Ctrl+Alt+T"),
+            );
+        }
+        return Ok(());
+    }
+    let (source, line_break) = normalise(&raw);
+    if !has_chinese(&source) {
+        return nothing_to_translate(state);
+    }
+    let lead_space = needs_lead_space(char_before(&run.range, ec), "A");
+    let anchor = text_rect(context, ec, &run.range);
+    let mut s = state.try_borrow_mut().map_err(|_| locked())?;
+    match anchor {
+        Some(rect) => s.ui.set_anchor(rect.left, rect.top, rect.bottom),
+        None => s.ui.anchor_to_caret(),
+    }
+    let generation = s.generation;
+    let started = s.worker.start_to(generation, source.clone(), false);
+    diagnostics::event(
+        "run_translation_start",
+        &format!("chars={}", source.chars().count()),
+    );
+    s.selection = Some(SelectionJob {
+        kind: JobKind::Run,
+        context: context.clone(),
+        range: run.range,
+        raw,
+        source,
+        line_break,
+        to_chinese: false,
+        lead_space,
+        generation,
+        result: None,
+        error: started.err(),
+    });
+    render(&mut s);
+    Ok(())
+}
+fn nothing_to_translate(state: &Rc<RefCell<State>>) -> Result<()> {
+    if let Ok(mut s) = state.try_borrow_mut() {
+        s.ui.flash_error(
+            "没有可翻译的中文",
+            "打完中文按 Ctrl+Enter · 或选中文字按 Ctrl+Alt+T",
+        );
+    }
+    Ok(())
+}
+unsafe fn char_before(range: &ITfRange, ec: u32) -> Option<char> {
+    let probe = range.Clone().ok()?;
+    probe.Collapse(ec, TF_ANCHOR_START).ok()?;
+    let mut moved = 0;
+    probe
+        .ShiftStart(ec, -1, &mut moved, std::ptr::null())
+        .ok()?;
+    if moved != -1 {
+        return None;
+    }
+    let mut buffer = [0u16; 2];
+    let mut len = 0u32;
+    probe.GetText(ec, 0, &mut buffer, &mut len).ok()?;
+    if len == 0 {
+        return None;
+    }
+    char::from_u32(buffer[0] as u32)
+}
+unsafe fn text_rect(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<RECT> {
+    let view = context.GetActiveView().ok()?;
+    let mut rect = RECT::default();
+    let mut clipped = BOOL::default();
+    view.GetTextExt(ec, range, &mut rect, &mut clipped).ok()?;
+    Some(rect)
 }
 pub(super) fn accept(state: &Rc<RefCell<State>>) -> Result<()> {
     let context = {
@@ -194,6 +480,11 @@ pub(super) fn on_result(
         Ok(text) if !text.trim().is_empty() => {
             diagnostics::event("selection_translated", "");
             job.result = Some(text.trim().to_string());
+            if job.kind == JobKind::Run {
+                drop(s);
+                let _ = accept(state);
+                return true;
+            }
         }
         Ok(_) => {
             diagnostics::event("selection_translation_empty", "");
@@ -212,6 +503,7 @@ pub(super) fn on_result(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Read,
+    Run,
     Replace,
 }
 fn request(state: &Rc<RefCell<State>>, context: &ITfContext, step: Step) -> Result<()> {
@@ -228,7 +520,7 @@ fn request(state: &Rc<RefCell<State>>, context: &ITfContext, step: Step) -> Resu
     }
     .into();
     let flags = match step {
-        Step::Read => TF_ES_ASYNCDONTCARE | TF_ES_READ,
+        Step::Read | Step::Run => TF_ES_ASYNCDONTCARE | TF_ES_READ,
         Step::Replace => TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
     };
     match unsafe { context.RequestEditSession(tid, &session, flags) } {
@@ -277,6 +569,7 @@ impl ITfEditSession_Impl for SelectionSession_Impl {
         unsafe {
             match self.step {
                 Step::Read => self.read(ec),
+                Step::Run => begin_run(&self.state, &self.context, ec),
                 Step::Replace => self.replace(ec),
             }
         }
@@ -327,13 +620,7 @@ impl SelectionSession_Impl {
         if source.is_empty() {
             return self.nothing_selected();
         }
-        let anchor = self.context.GetActiveView().ok().and_then(|view| {
-            let mut rect = RECT::default();
-            let mut clipped = BOOL::default();
-            view.GetTextExt(ec, &range, &mut rect, &mut clipped)
-                .ok()
-                .map(|()| rect)
-        });
+        let anchor = text_rect(&self.context, ec, &range);
         let to_chinese = translate_to_chinese(&source);
         let mut s = self.state.try_borrow_mut().map_err(|_| locked())?;
         match anchor {
@@ -352,12 +639,14 @@ impl SelectionSession_Impl {
             ),
         );
         s.selection = Some(SelectionJob {
+            kind: JobKind::Selection,
             context: self.context.clone(),
             range,
             raw,
             source,
             line_break,
             to_chinese,
+            lead_space: false,
             generation: self.generation,
             result: None,
             error: started.err(),
@@ -372,7 +661,7 @@ impl SelectionSession_Impl {
         Ok(())
     }
     unsafe fn replace(&self, ec: u32) -> Result<()> {
-        let (range, raw, text) = {
+        let (kind, range, raw, text) = {
             let s = self.state.try_borrow().map_err(|_| locked())?;
             let Some(job) = s.selection.as_ref() else {
                 return Ok(());
@@ -383,35 +672,60 @@ impl SelectionSession_Impl {
             let Some(result) = job.result.as_ref() else {
                 return Ok(());
             };
+            let english = with_line_breaks(result, job.line_break);
             (
+                job.kind,
                 job.range.clone(),
                 job.raw.clone(),
-                with_line_breaks(result, job.line_break),
+                if job.lead_space && needs_lead_space(Some('a'), &english) {
+                    format!(" {english}")
+                } else {
+                    english
+                },
             )
         };
-        // Only replace exactly what was translated: the same selection, holding
-        // the same text. Otherwise keep the document as it is.
-        let unchanged = match current_selection(&self.context, ec)? {
-            Some(selection) => {
-                selection
-                    .IsEqualStart(ec, &range, TF_ANCHOR_START)?
-                    .as_bool()
-                    && selection.IsEqualEnd(ec, &range, TF_ANCHOR_END)?.as_bool()
-                    && range_text(&range, ec)? == raw
-            }
-            None => false,
-        };
+        // Only replace exactly what was translated, holding the same text (and,
+        // for a selection, still selected). Otherwise keep the document as is.
+        let selection = current_selection(&self.context, ec)?;
+        let caret_at_end = selection.as_ref().is_some_and(|caret| {
+            caret.IsEmpty(ec).is_ok_and(|v| v.as_bool())
+                && caret
+                    .IsEqualStart(ec, &range, TF_ANCHOR_END)
+                    .is_ok_and(|v| v.as_bool())
+        });
+        let still_selected = selection.as_ref().is_some_and(|selected| {
+            selected
+                .IsEqualStart(ec, &range, TF_ANCHOR_START)
+                .is_ok_and(|v| v.as_bool())
+                && selected
+                    .IsEqualEnd(ec, &range, TF_ANCHOR_END)
+                    .is_ok_and(|v| v.as_bool())
+        });
+        let unchanged = (kind == JobKind::Run || still_selected) && range_text(&range, ec)? == raw;
         if !unchanged {
             diagnostics::event("selection_changed_before_replace", "");
             let mut s = self.state.try_borrow_mut().map_err(|_| locked())?;
             if let Some(job) = s.selection.as_mut() {
                 job.result = None;
-                job.error = Some("选中的文字已变化，未替换；请重新选中后 Ctrl+Alt+T".into());
+                job.error = Some(if kind == JobKind::Run {
+                    "这段中文已被改动，未替换；Ctrl+Enter 重新翻译".into()
+                } else {
+                    "选中的文字已变化，未替换；请重新选中后 Ctrl+Alt+T".into()
+                });
             }
             render(&mut s);
             return Ok(());
         }
         range.SetText(ec, 0, &text.encode_utf16().collect::<Vec<_>>())?;
+        if kind == JobKind::Run && !caret_at_end {
+            // The user moved on: leave their caret where it is.
+            diagnostics::event("run_replaced", "caret_elsewhere");
+            let mut s = self.state.try_borrow_mut().map_err(|_| locked())?;
+            s.selection = None;
+            s.generation = s.generation.wrapping_add(1);
+            s.ui.flash_success("英文已上屏 · Ctrl+Z 撤销");
+            return Ok(());
+        }
         let caret = range.Clone()?;
         caret.Collapse(ec, TF_ANCHOR_END)?;
         let mut selection = TF_SELECTION {
@@ -425,11 +739,23 @@ impl SelectionSession_Impl {
             .context
             .SetSelection(ec, std::slice::from_ref(&selection));
         std::mem::ManuallyDrop::drop(&mut selection.range);
-        diagnostics::event("selection_replaced", "");
+        diagnostics::event(
+            if kind == JobKind::Run {
+                "run_replaced"
+            } else {
+                "selection_replaced"
+            },
+            "",
+        );
         let mut s = self.state.try_borrow_mut().map_err(|_| locked())?;
         s.selection = None;
+        s.recent = None;
         s.generation = s.generation.wrapping_add(1);
-        s.ui.flash_success("译文已替换 · Ctrl+Z 可撤销");
+        s.ui.flash_success(if kind == JobKind::Run {
+            "英文已上屏 · Ctrl+Z 撤销"
+        } else {
+            "译文已替换 · Ctrl+Z 撤销"
+        });
         Ok(())
     }
 }
@@ -507,6 +833,165 @@ mod tests {
         ));
         assert!(translate_to_chinese("OK"));
         assert!(translate_to_chinese("fn main() {}"));
+    }
+    #[test]
+    fn ctrl_enter_takes_the_typed_run_only_in_plain_chinese_mode() {
+        let take = |mode, run, draft, busy, ctrl, alt, shift, win| {
+            takes_ctrl_enter(mode, run, draft, busy, 13, ctrl, alt, shift, win)
+        };
+        assert!(take(
+            Mode::Chinese,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        // No fresh run: Ctrl+Enter is the application's (send, submit...).
+        assert!(!take(
+            Mode::Chinese,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Composing: the composition path handles it (and includes the run).
+        assert!(!take(
+            Mode::Chinese,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!take(
+            Mode::Chinese,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!take(
+            Mode::English,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!take(
+            Mode::Translate,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!take(
+            Mode::Chinese,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!take(
+            Mode::Chinese,
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!take(
+            Mode::Chinese,
+            true,
+            false,
+            false,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!take(
+            Mode::Chinese,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!takes_ctrl_enter(
+            Mode::Chinese,
+            true,
+            false,
+            false,
+            0x41,
+            true,
+            false,
+            false,
+            false
+        ));
+    }
+    #[test]
+    fn editing_inside_the_sentence_keeps_the_run_and_navigation_ends_it() {
+        for key in [8, 16, 17, 18, 20, 91, 92, 160, 161, 162, 163, 164, 165] {
+            assert!(key_keeps_run(key, false), "{key}");
+        }
+        // 明天3点 / 2026 年: digits, numpad digits and spaces typed inline.
+        for key in [32, 0x30, 0x33, 0x39, 0x60, 0x69, 0x6E] {
+            assert!(key_keeps_run(key, false), "{key}");
+            assert!(!key_keeps_run(key, true), "Ctrl/Alt+{key}");
+        }
+        // Enter, Tab, Esc, arrows, Home/End, Delete, letters, Ctrl+C.
+        for key in [13, 9, 27, 37, 38, 39, 40, 36, 35, 46, 0x41, 0x43] {
+            assert!(!key_keeps_run(key, false), "{key}");
+            assert!(!key_keeps_run(key, true), "{key}");
+        }
+    }
+    #[test]
+    fn only_short_single_line_ascii_gaps_join_a_run() {
+        assert!(inline_gap("3"));
+        assert!(inline_gap(" 2026 "));
+        assert!(inline_gap("v1.2"));
+        assert!(!inline_gap(""));
+        assert!(!inline_gap("\n"));
+        assert!(!inline_gap("3\r\n"));
+        assert!(!inline_gap("。"));
+        assert!(!inline_gap(&"9".repeat(MAX_GAP + 1)));
+    }
+    #[test]
+    fn english_after_english_gets_one_space() {
+        assert!(needs_lead_space(Some('.'), "See you."));
+        assert!(needs_lead_space(Some('d'), "and then"));
+        assert!(!needs_lead_space(None, "Hello"));
+        assert!(!needs_lead_space(Some(' '), "Hello"));
+        assert!(!needs_lead_space(Some('\n'), "Hello"));
+        assert!(!needs_lead_space(Some('，'), "Hello"));
+        assert!(!needs_lead_space(Some('.'), " Hello"));
+        assert!(!needs_lead_space(Some('.'), ", then"));
+        assert!(has_chinese("会议 at 3pm"));
+        assert!(!has_chinese("nihao, OK"));
     }
     #[test]
     fn line_breaks_round_trip_in_the_editor_style() {
