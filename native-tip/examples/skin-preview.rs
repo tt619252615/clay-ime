@@ -32,6 +32,7 @@ fn main() {
             "success",
             "dark",
             "minimal",
+            "chinese-draft",
             "selection",
             "selection-dark",
             "selection-pending",

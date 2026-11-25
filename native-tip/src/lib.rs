@@ -206,9 +206,14 @@ struct State {
     translate_after_commit: bool,
     /// Raw-letter commits (Enter, mode switch) end the run.
     commit_ends_run: bool,
-    /// settings.json "translate_typed" (default true): Ctrl+Enter also
+    /// settings.json "translate_typed" (default false): Ctrl+Enter also
     /// translates Chinese already committed in the current run.
     translate_typed: bool,
+    /// settings.json "commit_on_select" (default true): Space/digit output
+    /// Chinese at once, like any IME; the pinyin being typed is the draft and
+    /// Ctrl+Enter translates it without the Chinese ever being committed.
+    /// false: selections accumulate in a draft until Enter / Ctrl+Enter.
+    commit_on_select: bool,
 }
 impl State {
     fn new() -> Self {
@@ -250,6 +255,9 @@ impl State {
             commit_ends_run: false,
             translate_typed: candidate_ui::settings()
                 .and_then(|s| s["translate_typed"].as_bool())
+                .unwrap_or(false),
+            commit_on_select: candidate_ui::settings()
+                .and_then(|s| s["commit_on_select"].as_bool())
                 .unwrap_or(true),
         }
     }
@@ -295,8 +303,13 @@ impl State {
         } else {
             self.ui.set_highlighted(self.highlighted);
             self.ui.set_paging(self.has_prev_page, self.has_next_page);
-            self.ui
-                .set_raw_preview(&rime_bridge::raw_from_preedit(&self.preedit));
+            // "Enter 输出 nihao" only when Enter outputs exactly those letters.
+            let raw = if self.sentence.is_empty() {
+                rime_bridge::raw_from_preedit(&self.preedit)
+            } else {
+                String::new()
+            };
+            self.ui.set_raw_preview(&raw);
             self.ui.show(&draft, &self.candidates, &self.status);
         }
     }
@@ -470,7 +483,7 @@ unsafe extern "system" fn timer_proc(
                     let _ = request_edit(&state, &ctx, text, EditKind::Finish);
                 } else {
                     diagnostics::event("translation_focus_changed", "");
-                    cancel_composition(&state);
+                    release_composition(&state);
                 }
             }
         }
@@ -615,8 +628,19 @@ fn is_quick_draft_key(key: usize, ctrl: bool, alt: bool, shift: bool, win: bool)
     key == 0x77 && !ctrl && !alt && !shift && !win // VK_F8
 }
 
-fn candidate_edit_kind(mode: Mode, has_confirmed_text: bool) -> EditKind {
-    if mode == Mode::Chinese && has_confirmed_text {
+/// How a Rime update reaches the document. By default (`commit_on_select`)
+/// confirmed Chinese is output at once; the pinyin still being typed is the
+/// draft that Ctrl+Enter translates. With `commit_on_select` off, selections
+/// stay in the underlined draft until Enter (Chinese) or Ctrl+Enter (English).
+/// `direct`: typed with no draft and produced finished text only (a lone
+/// "，"/"。"), which is output at once either way.
+fn candidate_edit_kind(
+    mode: Mode,
+    has_confirmed_text: bool,
+    commit_on_select: bool,
+    direct: bool,
+) -> EditKind {
+    if mode == Mode::Chinese && has_confirmed_text && (commit_on_select || direct) {
         EditKind::CommitChinese
     } else {
         EditKind::Update
@@ -702,7 +726,7 @@ fn switch_normal_mode(
             .is_some_and(|old| old.as_raw() != context.as_raw())
     });
     if changed {
-        cancel_composition(state);
+        release_composition(state);
     }
     let (draft, kind) = {
         let mut s = state
@@ -819,7 +843,34 @@ fn request_edit(
     }
     session_hr.ok()
 }
+/// Esc: discard the composition (draft and pinyin).
 fn cancel_composition(state: &Rc<RefCell<State>>) {
+    end_composition(state, false);
+}
+/// Focus, window or context change: never delete a draft the user did not
+/// cancel. The confirmed Chinese stays (pinyin as the letters typed) as plain
+/// text; a pending translation is dropped.
+fn release_composition(state: &Rc<RefCell<State>>) {
+    end_composition(state, true);
+}
+fn end_composition(state: &Rc<RefCell<State>>, keep: bool) {
+    let keep_text = if keep {
+        state
+            .try_borrow()
+            .map(|s| {
+                format!(
+                    "{}{}",
+                    s.sentence,
+                    rime_bridge::raw_from_preedit(&s.preedit)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !keep_text.is_empty() {
+        diagnostics::event("composition_kept", "");
+    }
     let owned = {
         let Ok(mut s) = state.try_borrow_mut() else {
             return;
@@ -836,7 +887,7 @@ fn cancel_composition(state: &Rc<RefCell<State>>) {
         }
     };
     if let Some((ctx, composition)) = owned {
-        let _ = request_edit(state, &ctx, String::new(), EditKind::Cancel);
+        let _ = request_edit(state, &ctx, keep_text, EditKind::Cancel);
         // Detach immediately: queued old cancellation carries its own COM range,
         // and must not cause new input to reuse that range or stale sentence.
         clear_owned(state, &composition);
@@ -970,7 +1021,7 @@ impl EditSession_Impl {
                 let cancel = s.generation == self.generation;
                 drop(s);
                 if cancel {
-                    cancel_composition(&self.state);
+                    release_composition(&self.state);
                 }
                 return Ok(());
             }
@@ -1076,7 +1127,14 @@ impl EditSession_Impl {
             }
             if self.kind == EditKind::Cancel || forbidden || self.text.is_empty() {
                 let _ = display_attributes::clear(&self.context, ec, &range);
-                range.SetText(ec, 0, &[])?;
+                // A released draft (focus change) is kept as plain text; Esc,
+                // empty drafts and private input scopes leave nothing behind.
+                let kept: Vec<u16> = if self.kind == EditKind::Cancel && !forbidden {
+                    self.text.encode_utf16().collect()
+                } else {
+                    vec![]
+                };
+                range.SetText(ec, 0, &kept)?;
                 composition.EndComposition(ec)?;
                 clear_owned(&self.state, &composition);
                 flash_normal_hint(&self.state, mode_hint);
@@ -1234,7 +1292,7 @@ impl ThreadEvents {
                     s.shift_tracker.reset();
                     s.recent = None;
                 }
-                cancel_composition(&state);
+                release_composition(&state);
             }
         }
     }
@@ -1293,7 +1351,7 @@ impl ITfTextInputProcessor_Impl for ClayTip_Impl {
         self.ActivateEx(ptim, tid, 0)
     }
     fn Deactivate(&self) -> Result<()> {
-        cancel_composition(&self.state);
+        release_composition(&self.state);
         let (keys, source, tid, timer, window, preserved) = {
             let Ok(mut s) = self.state.try_borrow_mut() else {
                 return Err(TF_E_LOCKED.into());
@@ -1517,6 +1575,7 @@ fn feed_key(state: &Rc<RefCell<State>>, ctx: &ITfContext, key: Option<(u32, u32)
         return Ok(());
     };
     s.translate_after_commit = false;
+    let fresh_draft = s.draft().is_empty();
     if let Some((key, mask)) = key {
         let fresh = s.draft().is_empty();
         let Some(engine) = s.engine.as_mut() else {
@@ -1553,7 +1612,8 @@ fn feed_key(state: &Rc<RefCell<State>>, ctx: &ITfContext, key: Option<(u32, u32)
     s.generation = s.generation.wrapping_add(1);
     // Normal composing: the candidate bar shows mode-specific key hints.
     s.status.clear();
-    let kind = candidate_edit_kind(s.mode, !s.sentence.is_empty());
+    let direct = fresh_draft && s.preedit.is_empty();
+    let kind = candidate_edit_kind(s.mode, !s.sentence.is_empty(), s.commit_on_select, direct);
     if kind == EditKind::CommitChinese {
         s.busy = true;
     }
@@ -1704,7 +1764,8 @@ fn can_eat(state: &Rc<RefCell<State>>, context: &Ref<'_, ITfContext>, key: usize
     if key == 27 && s.mode != Mode::English && s.engine.as_ref().is_some_and(Engine::needs_reset) {
         return true;
     }
-    let has_run = s.translate_typed
+    let has_run = s.commit_on_select
+        && s.translate_typed
         && s.recent
             .as_ref()
             .is_some_and(|run| run.context.as_raw() == ctx.as_raw());
@@ -1740,7 +1801,7 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 s.shift_tracker.reset();
                 s.recent = None;
             }
-            cancel_composition(&self.state);
+            release_composition(&self.state);
         }
         Ok(())
     }
@@ -1823,6 +1884,25 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                     diagnostics::event("translation_stopped", "");
                     return Ok(true.into());
                 }
+                if !s.busy && !s.preedit.is_empty() && !s.sentence.is_empty() {
+                    // First Esc drops only the pinyin being typed; the Chinese
+                    // already in the draft stays. A second Esc cancels the draft.
+                    if let Some(engine) = s.engine.as_mut() {
+                        engine.clear();
+                    }
+                    s.preedit.clear();
+                    s.candidates.clear();
+                    s.highlighted = 0;
+                    s.has_prev_page = false;
+                    s.has_next_page = false;
+                    s.status.clear();
+                    s.generation = s.generation.wrapping_add(1);
+                    s.context = Some(ctx.clone());
+                    let draft = s.draft();
+                    drop(s);
+                    request_edit(&self.state, &ctx, draft, EditKind::Update)?;
+                    return Ok(true.into());
+                }
             }
             cancel_composition(&self.state);
             return Ok(true.into());
@@ -1833,7 +1913,7 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 .is_some_and(|c| c.as_raw() != ctx.as_raw())
         });
         if context_changed {
-            cancel_composition(&self.state);
+            release_composition(&self.state);
         }
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return Ok(false.into());
@@ -1901,7 +1981,12 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
         s.context = Some(ctx.clone());
         if w.0 == 13 {
             if s.draft().is_empty() {
-                if ctrl && s.mode == Mode::Chinese && s.translate_typed && s.recent.is_some() {
+                if ctrl
+                    && s.mode == Mode::Chinese
+                    && s.commit_on_select
+                    && s.translate_typed
+                    && s.recent.is_some()
+                {
                     // Ctrl+Enter right after typing Chinese: translate the run.
                     drop(s);
                     selection::translate_recent(&self.state, &ctx)?;
@@ -1911,7 +1996,7 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 return Ok(false.into());
             }
             let translate = ctrl;
-            if translate && s.mode == Mode::Chinese && s.translate_typed {
+            if translate && s.mode == Mode::Chinese && s.commit_on_select && s.translate_typed {
                 // Plain Chinese mode: commit what is composed as Chinese, then
                 // translate the whole run it ends (Chinese typed just before it
                 // included) and replace it with English. No draft mode needed,
@@ -2388,11 +2473,31 @@ mod interaction_tests {
         assert!(is_toggle_shortcut(0x7b, true, false, true));
         assert!(!is_toggle_shortcut(0x7b, true, true, true));
         assert!(!is_toggle_shortcut(0x7b, false, false, true));
+        // Default: a selection stays in the Chinese draft.
         assert_eq!(
-            candidate_edit_kind(Mode::Chinese, true),
+            candidate_edit_kind(Mode::Chinese, true, false, false),
+            EditKind::Update
+        );
+        // A lone punctuation mark with no draft is output at once.
+        assert_eq!(
+            candidate_edit_kind(Mode::Chinese, true, false, true),
             EditKind::CommitChinese
         );
-        assert_eq!(candidate_edit_kind(Mode::Translate, true), EditKind::Update);
+        // settings.json "commit_on_select": true restores commit-per-selection.
+        assert_eq!(
+            candidate_edit_kind(Mode::Chinese, true, true, false),
+            EditKind::CommitChinese
+        );
+        assert_eq!(
+            candidate_edit_kind(Mode::Chinese, false, true, true),
+            EditKind::Update
+        );
+        for (commit_on_select, direct) in [(false, false), (true, true)] {
+            assert_eq!(
+                candidate_edit_kind(Mode::Translate, true, commit_on_select, direct),
+                EditKind::Update
+            );
+        }
     }
     fn captured(mode: Mode, has_draft: bool, key: usize, ctrl: bool, shift: bool) -> bool {
         capture_key(mode, true, false, has_draft, key, ctrl, false, shift, false)
