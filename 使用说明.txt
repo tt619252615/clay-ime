@@ -3,17 +3,15 @@
 已安装到 Windows 输入法列表；不需要打开测试面板。
 
 1. 按 Win + Space，选择“Clay · 本地中英输入法”。
-2. 默认正常中文：拼音输入，空格/数字选词上屏，不自动翻译。
-   正在打的拼音就是草稿：想要英文时不用选词，直接按 Ctrl + Enter，只有英文上屏。
-3. 打了拼音想直接输出字母：按 Enter（nihao 原样上屏）。
-4. 短按 Shift 切中英文（正在打的拼音按字母上屏）；Ctrl + Space 也可切换。
-5. 英文模式原样输入，不调用模型。
-6. 例：一口气打 womingtiansandiankaihui，不按空格，直接 Ctrl + Enter → "I have a meeting at 3 tomorrow." 上屏。
-   想先修正开头的词：用数字选一个只覆盖开头的候选（选好的词留在草稿里，不上屏），再 Ctrl + Enter。
-   （空格选的若是整句候选，会直接按中文上屏。）
-   要分很多段选词的长句：先按 F8（或 Ctrl + Shift + F12 / Ctrl + Alt + E）进入翻译草稿，选词只累积，最后 Ctrl + Enter。
-7. 普通 Enter 永远不触发翻译。翻译中按 Esc 停止并保留中文草稿，再按 Esc 取消。
-   切换窗口或点到别处时，没上屏的草稿按中文保留，不会丢。
+2. 中文输入就是草稿：空格/数字选词先进草稿（带下划线），可以分几段接着打。
+   Enter：草稿原样上屏。Ctrl + Enter：整个草稿译成英文，只有英文上屏。
+3. 草稿里要写英文：短按 Shift，直接打英文（写进同一个草稿）；再短按 Shift 回到中文。
+   例：wo ming tian yong 空格 → Shift → Python → Shift → xie dai ma 空格 → Ctrl + Enter。
+4. 不想选词：一口气打 womingtiansandiankaihui，直接 Ctrl + Enter → "I have a meeting at 3 tomorrow." 上屏。
+5. 没有草稿时短按 Shift 或 Ctrl + Space 切中英文；英文模式原样输入，不调用模型。
+6. 不再需要 F8：草稿就是默认的中文输入。
+7. 普通 Enter 永远不触发翻译。翻译中按 Esc 停止并保留草稿，再按 Esc 取消。
+   切换窗口或点到别处时，没上屏的草稿按原样保留，不会丢。
 8. 翻译结束或取消后回到原来的中/英模式。
 9. 选中翻译：在任意输入框里选中一段文字，按 Ctrl + Alt + T。
    中文译成英文、英文译成中文；结果出来后 Enter 替换选中文字，Ctrl + C 只复制，Esc 关闭。

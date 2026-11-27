@@ -209,10 +209,12 @@ struct State {
     /// settings.json "translate_typed" (default false): Ctrl+Enter also
     /// translates Chinese already committed in the current run.
     translate_typed: bool,
-    /// settings.json "commit_on_select" (default true): Space/digit output
-    /// Chinese at once, like any IME; the pinyin being typed is the draft and
-    /// Ctrl+Enter translates it without the Chinese ever being committed.
-    /// false: selections accumulate in a draft until Enter / Ctrl+Enter.
+    /// settings.json "commit_on_select" (default false): Chinese input is a
+    /// draft. Space/digit selections accumulate in it, a Shift tap switches the
+    /// draft between Chinese and English without ending it, Enter outputs it
+    /// and Ctrl+Enter outputs its English translation.
+    /// true: every selection is output at once, like most IMEs; only the pinyin
+    /// being typed is a draft, and Shift outputs it before switching.
     commit_on_select: bool,
 }
 impl State {
@@ -258,7 +260,7 @@ impl State {
                 .unwrap_or(false),
             commit_on_select: candidate_ui::settings()
                 .and_then(|s| s["commit_on_select"].as_bool())
-                .unwrap_or(true),
+                .unwrap_or(false),
         }
     }
     fn draft(&self) -> String {
@@ -620,18 +622,10 @@ fn confirms_as(mode: Mode, ctrl: bool) -> EditKind {
 fn requires_model(mode: Mode, kind: EditKind) -> bool {
     mode == Mode::Translate && kind == EditKind::Translate
 }
-fn is_toggle_shortcut(key: usize, ctrl: bool, alt: bool, shift: bool) -> bool {
-    ctrl && ((key == 0x45 && alt && !shift) || (key == 0x7b && shift && !alt))
-}
-
-fn is_quick_draft_key(key: usize, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
-    key == 0x77 && !ctrl && !alt && !shift && !win // VK_F8
-}
-
-/// How a Rime update reaches the document. By default (`commit_on_select`)
-/// confirmed Chinese is output at once; the pinyin still being typed is the
-/// draft that Ctrl+Enter translates. With `commit_on_select` off, selections
-/// stay in the underlined draft until Enter (Chinese) or Ctrl+Enter (English).
+/// How a Rime update reaches the document. By default selections stay in the
+/// underlined draft until Enter (as typed) or Ctrl+Enter (English). With
+/// `commit_on_select`, confirmed Chinese is output at once and only the pinyin
+/// still being typed is the draft.
 /// `direct`: typed with no draft and produced finished text only (a lone
 /// "，"/"。"), which is output at once either way.
 fn candidate_edit_kind(
@@ -649,6 +643,33 @@ fn candidate_edit_kind(
 fn normal_toggle_shortcut(key: usize, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
     key == 32 && ctrl && !alt && !shift && !win
 }
+/// The draft keeps the 中/英 choice of each part: Shift switches languages
+/// without ending it (draft input), or outputs it first (`commit_on_select`).
+fn shift_keeps_draft(commit_on_select: bool) -> bool {
+    !commit_on_select
+}
+/// English inside an open draft (Shift tapped while composing): printable keys
+/// write into the draft; Enter/Ctrl+Enter/Esc/Backspace edit it, and caret
+/// keys are swallowed so the caret stays at the end of the draft.
+fn english_draft_key(
+    busy: bool,
+    key: usize,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> bool {
+    if alt || win {
+        return false;
+    }
+    if ctrl {
+        return key == 13;
+    }
+    if busy {
+        return !matches!(key, 16 | 17 | 18 | 91 | 92 | 160 | 161);
+    }
+    keymap::typed_char(key, shift, false).is_some() || matches!(key, 8 | 13 | 27 | 33..=40 | 46)
+}
 #[allow(clippy::too_many_arguments)]
 fn capture_key(
     mode: Mode,
@@ -661,23 +682,19 @@ fn capture_key(
     shift: bool,
     win: bool,
 ) -> bool {
-    if !win
-        && (is_toggle_shortcut(key, ctrl, alt, shift)
-            || normal_toggle_shortcut(key, ctrl, alt, shift, win))
-    {
+    if !win && normal_toggle_shortcut(key, ctrl, alt, shift, win) {
         return true;
     }
     // Translate selected text works in every mode, but not mid-composition.
     if !win && !has_draft && !busy && selection::is_shortcut(key, ctrl, alt, shift) {
         return true;
     }
-    if mode == Mode::English || !engine_ready {
-        return false;
+    if mode == Mode::English {
+        // Without a draft English is plain pass-through.
+        return has_draft && english_draft_key(busy, key, ctrl, alt, shift, win);
     }
-    if is_quick_draft_key(key, ctrl, alt, shift, win) {
-        // Leave F8 to the app unless Clay owns a draft. During translation,
-        // swallowing a repeat is safer than exiting or delivering it to the app.
-        return has_draft;
+    if !engine_ready {
+        return false;
     }
     if busy {
         return (mode == Mode::Translate && ctrl && !alt && key == 13)
@@ -734,6 +751,41 @@ fn switch_normal_mode(
             .map_err(|_| windows::core::Error::from_hresult(TF_E_LOCKED))?;
         if let Some(subscription) = &s.mode_subscription {
             let _ = subscription.take_change();
+        }
+        let has_draft = !s.draft().is_empty() || s.composition.is_some();
+        if has_draft && shift_keeps_draft(s.commit_on_select) {
+            // The draft stays open; only the language of the next keys changes
+            // (我明天用 + Shift + Python + Shift + 写代码 is one draft).
+            s.recent = None;
+            s.normal_mode = target;
+            if s.busy {
+                // A translation or commit is in flight and finishes as asked;
+                // clear() then applies the new mode.
+                if s.mode != Mode::Translate {
+                    s.mode = target.mode();
+                }
+                return Ok(());
+            }
+            s.context = Some(context.clone());
+            if target == NormalMode::English {
+                // Pinyin not converted yet becomes the letters typed, like
+                // Microsoft Pinyin: "python" + Shift -> python.
+                commit_raw_input(&mut s);
+            }
+            s.mode = target.mode();
+            s.generation = s.generation.wrapping_add(1);
+            s.status.clear();
+            diagnostics::event(
+                "draft_language_switched",
+                if target == NormalMode::English {
+                    "english"
+                } else {
+                    "chinese"
+                },
+            );
+            let text = s.draft();
+            drop(s);
+            return request_edit(state, context, text, EditKind::Update);
         }
         s.worker.cancel();
         s.generation = s.generation.wrapping_add(1);
@@ -1613,6 +1665,9 @@ fn feed_key(state: &Rc<RefCell<State>>, ctx: &ITfContext, key: Option<(u32, u32)
     // Normal composing: the candidate bar shows mode-specific key hints.
     s.status.clear();
     let direct = fresh_draft && s.preedit.is_empty();
+    if fresh_draft && !direct {
+        s.worker.keep_warm();
+    }
     let kind = candidate_edit_kind(s.mode, !s.sentence.is_empty(), s.commit_on_select, direct);
     if kind == EditKind::CommitChinese {
         s.busy = true;
@@ -1620,6 +1675,28 @@ fn feed_key(state: &Rc<RefCell<State>>, ctx: &ITfContext, key: Option<(u32, u32)
     let draft = s.draft();
     drop(s);
     request_edit(state, ctx, draft, kind)
+}
+/// English written inside a draft: the character joins the draft as typed
+/// (`None`: Backspace). Rime is not involved, so this works without it.
+fn feed_text(state: &Rc<RefCell<State>>, ctx: &ITfContext, typed: Option<char>) -> Result<()> {
+    let Ok(mut s) = state.try_borrow_mut() else {
+        return Ok(());
+    };
+    match typed {
+        Some(character) => s.sentence.push(character),
+        None => {
+            s.sentence.pop();
+        }
+    }
+    s.generation = s.generation.wrapping_add(1);
+    s.status.clear();
+    // An emptied draft ends the composition; English is pass-through again.
+    let draft = s.draft();
+    drop(s);
+    request_edit(state, ctx, draft, EditKind::Update)
+}
+fn caps_lock_on() -> bool {
+    unsafe { GetKeyState(0x14) & 1 != 0 }
 }
 fn confirm_all_candidates(s: &mut State) -> bool {
     if s.preedit.is_empty() {
@@ -1918,55 +1995,6 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return Ok(false.into());
         };
-        let quick_draft = is_quick_draft_key(w.0, ctrl, alt, shift, win_held());
-        if quick_draft && s.draft().is_empty() {
-            return Ok(false.into());
-        }
-        if quick_draft || (is_toggle_shortcut(w.0, ctrl, alt, shift) && !win_held()) {
-            if (l.0 as usize) & (1 << 30) != 0 {
-                return Ok(true.into());
-            }
-            if quick_draft && (s.busy || s.mode != Mode::Chinese) {
-                return Ok(true.into());
-            }
-            if s.mode == Mode::Translate {
-                diagnostics::event("translation_draft_mode_exited", "shortcut");
-                let target = s.normal_mode;
-                drop(s);
-                switch_normal_mode(&self.state, &ctx, target)?;
-                return Ok(true.into());
-            }
-            if s.engine.is_none() {
-                s.status = "中文引擎不可用；仍可切换英文输入".into();
-                diagnostics::event("translation_engine_unavailable", "");
-                let mode = s.mode.ui();
-                s.ui.flash_input_mode_hint(mode);
-                return Ok(true.into());
-            }
-            s.worker.cancel();
-            // Load the local model while the user is still typing, so the first
-            // Ctrl+Enter does not also pay the model load time. Explicit mode only.
-            s.worker.warm_up();
-            s.generation = s.generation.wrapping_add(1);
-            s.busy = false;
-            s.mode = Mode::Translate;
-            diagnostics::event(
-                "translation_draft_mode_entered",
-                if quick_draft { "quick_key" } else { "shortcut" },
-            );
-            s.pending_mode_hint = None;
-            s.context = Some(ctx.clone());
-            s.status.clear();
-            if s.draft().is_empty() {
-                s.ui.flash_input_mode_hint(InputMode::Translate);
-                return Ok(true.into());
-            }
-            let draft = s.draft();
-            s.render();
-            drop(s);
-            request_edit(&self.state, &ctx, draft, EditKind::Update)?;
-            return Ok(true.into());
-        }
         if s.busy {
             // Plain Enter is an explicit Chinese commit even while a model job
             // or English edit is pending; invalidate that work before continuing.
@@ -2038,6 +2066,21 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             s.render();
             drop(s);
             request_edit(&self.state, &ctx, draft, kind)?;
+            return Ok(true.into());
+        }
+        if s.mode == Mode::English {
+            // English inside the draft (Shift was tapped while composing).
+            let typed = if w.0 == 8 {
+                None
+            } else {
+                match keymap::typed_char(w.0, shift, caps_lock_on()) {
+                    Some(character) => Some(character),
+                    // Caret keys: swallowed, the caret stays at the draft end.
+                    None => return Ok(true.into()),
+                }
+            };
+            drop(s);
+            feed_text(&self.state, &ctx, typed)?;
             return Ok(true.into());
         }
         let key = if w.0 == 8 && s.preedit.is_empty() {
@@ -2267,21 +2310,22 @@ mod edit_state_tests {
         assert_eq!(model_calls, 0);
     }
     #[test]
-    fn only_explicit_shortcut_mode_and_ctrl_enter_translate() {
-        assert!(is_toggle_shortcut(0x45, true, true, false));
-        for modifiers in [
-            (false, true, false),
-            (true, false, false),
-            (true, true, true),
-        ] {
-            assert!(!is_toggle_shortcut(
-                0x45,
-                modifiers.0,
-                modifiers.1,
-                modifiers.2
-            ));
+    fn only_ctrl_enter_translates() {
+        // Chinese input is the draft: the old draft-mode keys (F8,
+        // Ctrl+Alt+E, Ctrl+Shift+F12) belong to the application again.
+        for mode in [Mode::Chinese, Mode::English] {
+            for has_draft in [false, true] {
+                for (key, ctrl, alt, shift) in [
+                    (0x77, false, false, false),
+                    (0x45, true, true, false),
+                    (0x7b, true, false, true),
+                ] {
+                    assert!(!capture_key(
+                        mode, true, false, has_draft, key, ctrl, alt, shift, false
+                    ));
+                }
+            }
         }
-        assert!(!is_toggle_shortcut(0x46, true, true, false));
         assert_eq!(confirms_as(Mode::Translate, true), EditKind::Translate);
         assert!(requires_model(
             Mode::Translate,
@@ -2333,9 +2377,7 @@ mod english_mode_tests {
                     shift,
                     win,
                 );
-                let shortcut = !win
-                    && (is_toggle_shortcut(key, ctrl, alt, shift)
-                        || normal_toggle_shortcut(key, ctrl, alt, shift, win));
+                let shortcut = !win && normal_toggle_shortcut(key, ctrl, alt, shift, win);
                 assert_eq!(
                     captured, shortcut,
                     "key {key} must be forwarded unless it is an explicit mode shortcut"
@@ -2440,39 +2482,74 @@ mod english_mode_tests {
 mod interaction_tests {
     use super::*;
     #[test]
-    fn f8_only_captures_an_active_clay_draft_without_modifiers() {
-        let f8 = 0x77;
-        assert!(captured(Mode::Chinese, true, f8, false, false));
-        assert!(captured(Mode::Translate, true, f8, false, false));
-        for mode in [Mode::Chinese, Mode::English, Mode::Translate] {
-            assert!(!captured(mode, false, f8, false, false));
-        }
-        assert!(!captured(Mode::English, true, f8, false, false));
-        assert!(!captured(Mode::Chinese, true, f8, true, false));
-        assert!(!captured(Mode::Chinese, true, f8, false, true));
-        for (engine_ready, alt, win) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
+    fn english_inside_a_draft_writes_into_it() {
+        // Shift tapped while composing: printable keys extend the draft, even
+        // without the pinyin engine; caret keys stay with the draft.
+        for key in [
+            0x41, 0x5a, 0x30, 0x39, 32, 0xbe, 0xbc, 0xde, 0x60, 8, 13, 27, 37, 39, 46,
         ] {
-            assert!(!capture_key(
-                Mode::Chinese,
-                engine_ready,
-                false,
-                true,
-                f8,
-                false,
-                alt,
-                false,
-                win,
-            ));
+            for shift in [false, true] {
+                assert!(
+                    capture_key(
+                        Mode::English,
+                        false,
+                        false,
+                        true,
+                        key,
+                        false,
+                        false,
+                        shift,
+                        false
+                    ),
+                    "{key} shift={shift}"
+                );
+            }
         }
+        // Ctrl+Enter translates the mixed draft; other chords stay the app's.
+        assert!(capture_key(
+            Mode::English,
+            true,
+            false,
+            true,
+            13,
+            true,
+            false,
+            false,
+            false
+        ));
+        for (key, ctrl, alt, win) in [
+            (0x41, true, false, false),
+            (0x43, true, false, false),
+            (0x41, false, true, false),
+            (0x41, false, false, true),
+            (9, false, false, false),
+            (0x70, false, false, false),
+            (0x77, false, false, false),
+        ] {
+            assert!(
+                !capture_key(Mode::English, true, false, true, key, ctrl, alt, false, win),
+                "{key}"
+            );
+        }
+        // No draft: English stays pass-through.
+        assert!(!capture_key(
+            Mode::English,
+            true,
+            false,
+            false,
+            0x41,
+            false,
+            false,
+            false,
+            false
+        ));
+        // Default draft input keeps the draft across Shift; commit_on_select
+        // outputs it first.
+        assert!(shift_keeps_draft(false));
+        assert!(!shift_keeps_draft(true));
     }
     #[test]
-    fn alternate_draft_shortcut_and_candidate_confirmation_keep_draft_open() {
-        assert!(is_toggle_shortcut(0x7b, true, false, true));
-        assert!(!is_toggle_shortcut(0x7b, true, true, true));
-        assert!(!is_toggle_shortcut(0x7b, false, false, true));
+    fn candidate_confirmation_keeps_the_draft_open() {
         // Default: a selection stays in the Chinese draft.
         assert_eq!(
             candidate_edit_kind(Mode::Chinese, true, false, false),
@@ -2517,7 +2594,10 @@ mod interaction_tests {
         assert!(captured(Mode::Chinese, true, 13, true, false));
         assert!(captured(Mode::Translate, true, 13, true, false));
         assert!(!captured(Mode::Chinese, false, 13, true, false));
-        assert!(!captured(Mode::English, true, 13, true, false));
+        // English written inside a draft translates with it; plain English
+        // (no draft) leaves Ctrl+Enter to the application.
+        assert!(captured(Mode::English, true, 13, true, false));
+        assert!(!captured(Mode::English, false, 13, true, false));
         // Ctrl+A/C/V/Backspace stay the application's. (Ctrl+Space is not in
         // this list: it is the 中/英 toggle and is always taken.)
         for key in [0x41, 0x43, 0x56, 8] {
@@ -2630,7 +2710,7 @@ mod shift_message_tests {
             false,
             false
         ));
-        assert!(capture_key(
+        assert!(!capture_key(
             Mode::English,
             false,
             false,
