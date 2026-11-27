@@ -21,7 +21,7 @@ if (Test-Path "$PSScriptRoot\.tools\cargo\bin\cargo.exe") {
 $oldBrokerVersion = $env:CLAY_COMPATIBLE_BROKER_VERSION
 try {
     $env:CLAY_COMPATIBLE_BROKER_VERSION = if ($CompatibleBrokerVersion) { $CompatibleBrokerVersion } else { $null }
-    $crates = @('translation-client','translation-worker','rime-engine','rime-client','rime-host','native-tip','registrar')
+    $crates = @('translation-client','translation-worker','rime-engine','rime-client','rime-host','native-tip','tip-loader','registrar')
     foreach ($crate in $crates) {
         cargo test --manifest-path "$crate\Cargo.toml" --locked
         if ($LASTEXITCODE -ne 0) { throw "$crate tests failed" }
@@ -38,6 +38,7 @@ foreach ($path in @($stage,$dest)) {
 }
 New-Item -ItemType Directory -Force $stage,"$stage\data","$stage\licenses" | Out-Null
 Copy-Item -LiteralPath "$PSScriptRoot\native-tip\target\release\clay_tip.dll" -Destination $stage
+Copy-Item -LiteralPath "$PSScriptRoot\tip-loader\target\release\clay_tip_loader.dll" -Destination $stage
 Copy-Item -LiteralPath "$PSScriptRoot\translation-worker\target\release\clay-translate.exe" -Destination $stage
 Copy-Item -LiteralPath "$PSScriptRoot\registrar\target\release\clay-registrar.exe" -Destination $stage
 Copy-Item -LiteralPath "$PSScriptRoot\vendor\rime\dist\lib\rime.dll" -Destination $stage
