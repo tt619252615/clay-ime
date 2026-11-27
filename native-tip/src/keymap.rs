@@ -106,9 +106,41 @@ pub fn rime_key(vk: usize, shift: bool) -> Option<u32> {
     })
 }
 
+/// The character a key types (US layout), for English written inside a draft.
+/// `None` for keys that type nothing (caret keys, Tab, function keys).
+pub fn typed_char(vk: usize, shift: bool, caps_lock: bool) -> Option<char> {
+    match vk {
+        0x41..=0x5a if shift == caps_lock => Some((vk as u8 + 32) as char),
+        0x41..=0x5a => Some(vk as u8 as char),
+        0x60..=0x69 => Some((b'0' + (vk - 0x60) as u8) as char),
+        0x6a => Some('*'),
+        0x6b => Some('+'),
+        0x6d => Some('-'),
+        0x6e => Some('.'),
+        0x6f => Some('/'),
+        _ => rime_key(vk, shift)
+            .filter(|key| (0x20..=0x7e).contains(key))
+            .and_then(char::from_u32),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn english_in_a_draft_types_what_the_key_shows() {
+        assert_eq!(typed_char(0x50, false, false), Some('p'));
+        assert_eq!(typed_char(0x50, true, false), Some('P'));
+        assert_eq!(typed_char(0x50, false, true), Some('P'));
+        assert_eq!(typed_char(0x50, true, true), Some('p'));
+        assert_eq!(typed_char(0x20, false, false), Some(' '));
+        assert_eq!(typed_char(0x31, true, false), Some('!'));
+        assert_eq!(typed_char(0xbe, false, false), Some('.'));
+        assert_eq!(typed_char(0x63, false, false), Some('3'));
+        for silent in [0x08, 0x09, 0x0d, 0x1b, 0x25, 0x2e, 0x70, 0x10] {
+            assert_eq!(typed_char(silent, false, false), None, "{silent}");
+        }
+    }
     #[test]
     fn punctuation_is_not_a_windows_virtual_key() {
         assert_eq!(rime_key(0xbe, false), Some('.' as u32));

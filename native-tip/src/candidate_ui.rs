@@ -150,10 +150,14 @@ impl CandidateUi {
         if prefs.mascot {
             warm_assets();
         }
+        let mut skin = Skin::new(prefs);
+        skin.direct_commit = settings()
+            .and_then(|s| s["commit_on_select"].as_bool())
+            .unwrap_or(false);
         Self {
             hwnd: std::ptr::null_mut(),
             content: Box::new(Content {
-                skin: Skin::new(prefs),
+                skin,
                 anchor: None,
                 position: POINT { x: 0, y: 0 },
                 size: SIZE { cx: 0, cy: 0 },
