@@ -2232,6 +2232,25 @@ pub unsafe extern "system" fn DllGetClassObject(
     .into();
     factory.query(iid, out)
 }
+/// For the hot-update loader (clay_tip_loader.dll): whether Clay on this
+/// thread is composing, translating or showing a card, which swapping to a
+/// new DLL would interrupt. The loader retries a second later.
+#[no_mangle]
+pub extern "system" fn ClayTipBusy() -> BOOL {
+    TIMERS
+        .with(|timers| {
+            let Ok(timers) = timers.try_borrow() else {
+                return true;
+            };
+            timers.values().filter_map(Weak::upgrade).any(|state| {
+                state
+                    .try_borrow()
+                    .map(|s| s.composition.is_some() || s.busy || s.selection.is_some())
+                    .unwrap_or(true)
+            })
+        })
+        .into()
+}
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     if OBJECTS.load(Ordering::SeqCst) == 0 && LOCKS.load(Ordering::SeqCst) == 0 {
