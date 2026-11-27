@@ -66,13 +66,26 @@ Rust 编写的 Windows x64 TSF 输入法开发版。它注册为真正的系统�
 角色PNG后台预热，不阻塞首个按键解码；隐藏时停止帧刷新，尊重系统减少动画。也可在 `%LOCALAPPDATA%/ClayIME/settings.json` 设置下列选项（新进程首次使用时读取）：
 
 ```json
-{"animations": false, "mascot": false, "hints": false, "theme": "auto"}
+{"animations": false, "mascot": false, "hints": false, "theme": "auto", "desktop_mascot": true}
 ```
 
 - `hints: false`：去掉候选下方的按键提示行，变成更接近系统输入法的两行候选条（出错提示仍会显示）。
 - `theme`：`auto`（默认，跟随 Windows“应用模式”的深浅色）、`light` 或 `dark`。
 
 动画预览在 `assets/previews/english-mode-animation.gif`，透明源图与提示词说明在 `assets/README.md`。预览只验证皮肤，不证明系统输入链已通过。
+
+### 桌面陶陶
+
+启用陶陶输入法后，屏幕右下角常驻一个小陶陶，趴在状态条上：
+
+- 状态条左边是 **中/英** 徽标，右边写着输入法正在做什么（中文输入 / 英文输入 / 草稿中 / 翻译中 3s / 已上屏 / 翻译失败 / 打盹中）。不显示任何输入内容。
+- 动作：打字时每个键轻轻一跳；翻译时抱着回车键想“…”；英文上屏时挥手；90 秒没打字就闭眼打盹冒“z”；拍拍她会挥手回应。
+- **点 中/英 徽标**：切换中英文（与短按 Shift 相同，草稿不会结束）。
+- **拖动**：放到任意位置，所有应用都记住这个位置。
+- 悬停时左上角出现 **–**：收起成小头像；点头像展开。
+- 只在当前前台应用正在用陶陶输入法时显示；切到别的输入法、全屏游戏或视频时自动隐藏。不抢焦点。
+
+`settings.json` 里 `"desktop_mascot": false` 可关闭桌面陶陶。
 
 ## 构建与校验
 
