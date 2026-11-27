@@ -611,6 +611,9 @@ pub struct Skin {
     pub error_hint: bool,
     /// Follow Windows dark app mode.
     pub dark: bool,
+    /// settings.json "commit_on_select": Space outputs Chinese at once instead
+    /// of adding it to the draft.
+    pub direct_commit: bool,
     /// Pointer hover; only interactive targets are kept.
     pub hovered: Option<Hit>,
     pub selection: Option<SelectionView>,
@@ -640,6 +643,7 @@ impl Skin {
             mode_hint: false,
             error_hint: false,
             dark: false,
+            direct_commit: false,
             hovered: None,
             selection: None,
             revision: 0,
@@ -756,7 +760,10 @@ impl Skin {
             match self.input_mode {
                 InputMode::Translate => "空格选词留在草稿 · Ctrl+Enter 翻译",
                 InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译",
-                InputMode::Chinese => "空格选词上屏 · 打完拼音 Ctrl+Enter 不选词直接译英",
+                InputMode::Chinese if self.direct_commit => {
+                    "空格选词上屏 · 打完拼音 Ctrl+Enter 不选词直接译英"
+                }
+                InputMode::Chinese => "选词进草稿 · Enter 上屏 · Ctrl+Enter 译成英文",
             }
             .into()
         } else if self.mood == Mood::Thinking {
@@ -788,14 +795,21 @@ impl Skin {
                 "Ctrl+Enter 译成英文 · Enter 中文上屏 · Esc 取消".into()
             }
             InputMode::Translate => "空格选词加入草稿 · Ctrl+Enter 译成英文".into(),
+            // English written inside the draft after a Shift tap.
+            InputMode::English => "Shift 回中文 · Enter 上屏 · Ctrl+Enter 英文上屏".into(),
             _ if self.candidates.is_empty() => {
-                "Enter 中文上屏 · Ctrl+Enter 英文上屏 · Esc 取消".into()
+                "Enter 中文上屏 · Ctrl+Enter 英文上屏 · Shift 写英文".into()
             }
             _ if self.raw_preview.is_empty() => {
                 "空格选词 · Enter 中文上屏 · Ctrl+Enter 英文上屏".into()
             }
             _ => format!(
-                "空格上屏 · Enter 输出 {} · Ctrl+Enter 直接译英",
+                "{} · Enter 输出 {} · Ctrl+Enter 直接译英",
+                if self.direct_commit {
+                    "空格上屏"
+                } else {
+                    "空格选词"
+                },
                 shorten(&self.raw_preview, 14)
             ),
         }
@@ -1611,6 +1625,11 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.raw_preview = "我稍后把文件发给你shijie".into();
             skin.has_next_page = true;
         }
+        "english-draft" => {
+            // Shift tapped inside a draft: English joins the same draft.
+            skin.input_mode = InputMode::English;
+            skin.text = "我明天用 Python".into();
+        }
         "draft" => {
             skin.input_mode = InputMode::Translate;
             skin.text = "我稍后把文件发给你".into();
@@ -1804,7 +1823,10 @@ mod tests {
         assert!(draft.hint().contains("Enter 中文上屏"));
         assert!(draft.hint().contains("Ctrl+Enter 英文上屏"));
         draft.candidates.clear();
-        assert!(draft.hint().contains("Esc 取消"));
+        assert!(draft.hint().contains("Shift 写英文"));
+        let english = preview_skin("english-draft", 1.0);
+        assert!(english.hint().starts_with("Shift 回中文"));
+        assert!(english.hint().contains("Ctrl+Enter 英文上屏"));
         let mut translate = preview_skin("translate", 1.0);
         assert!(translate.hint().contains("Ctrl+Enter 译成英文"));
         translate.status = "无法连接本机 Ollama".into();
