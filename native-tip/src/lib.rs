@@ -392,6 +392,10 @@ fn on_ui_action(state: &Rc<RefCell<State>>, action: UiAction) {
         let _ = selection::accept(state);
         return;
     }
+    if action == UiAction::ToggleMode {
+        toggle_from_mascot(state);
+        return;
+    }
     let context = {
         let Ok(s) = state.try_borrow() else {
             return;
@@ -410,10 +414,45 @@ fn on_ui_action(state: &Rc<RefCell<State>>, action: UiAction) {
         UiAction::Candidate(index) => 0x31 + index as u32,
         UiAction::PrevPage => 0xff55,
         UiAction::NextPage => 0xff56,
-        UiAction::Accept => return,
+        UiAction::Accept | UiAction::ToggleMode => return,
     };
     diagnostics::event("candidate_clicked", &format!("{action:?}"));
     let _ = feed_key(state, &context, Some((key, 0)));
+}
+/// The desktop mascot's 中/英 badge: same as a Shift tap in the focused
+/// document (an open draft stays open and switches language).
+fn toggle_from_mascot(state: &Rc<RefCell<State>>) {
+    let (context, target) = {
+        let Ok(s) = state.try_borrow() else {
+            return;
+        };
+        if !s.active {
+            return;
+        }
+        let context = s
+            .manager
+            .as_ref()
+            .and_then(|manager| unsafe { manager.GetFocus().ok() })
+            .and_then(|document| unsafe { document.GetTop().ok() });
+        (context, s.normal_mode.toggled())
+    };
+    diagnostics::event("mascot_toggle_mode", "");
+    match context {
+        Some(context) => {
+            let _ = switch_normal_mode(state, &context, target);
+        }
+        None => {
+            // No document has focus (e.g. the desktop): just remember the mode.
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.normal_mode = target;
+                if s.draft().is_empty() && s.composition.is_none() {
+                    s.mode = target.mode();
+                    let mode = s.mode.ui();
+                    s.ui.set_input_mode(mode);
+                }
+            }
+        }
+    }
 }
 unsafe extern "system" fn timer_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -1424,6 +1463,7 @@ impl ITfTextInputProcessor_Impl for ClayTip_Impl {
             );
             s.message_window = std::ptr::null_mut();
             s.ui.set_owner(std::ptr::null_mut());
+            s.ui.pet_deactivate();
             s.manager = None;
             s.timer = 0;
             s.engine = None;
@@ -1584,6 +1624,9 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
                 t.borrow_mut().insert(s.timer, Rc::downgrade(&self.state));
             });
         }
+        let mode = s.mode.ui();
+        s.ui.set_input_mode(mode);
+        s.ui.pet_activate();
         Ok(())
     }
 }

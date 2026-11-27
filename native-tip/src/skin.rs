@@ -15,19 +15,19 @@ use std::{
 /// warm charcoal with the same accent hue, following Windows "app mode".
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
-    ink: [u8; 3],
-    ink_soft: [u8; 3],
-    ink_faint: [u8; 3],
-    accent: [u8; 3],
-    notice: [u8; 3],
-    paper: [u8; 3],
-    edge: [u8; 3],
-    pill: [u8; 3],
-    hover: [u8; 3],
-    shadow: [u8; 3],
-    shadow_alpha: f32,
-    chip_zh: [u8; 3],
-    chip_tr: [u8; 3],
+    pub ink: [u8; 3],
+    pub ink_soft: [u8; 3],
+    pub ink_faint: [u8; 3],
+    pub accent: [u8; 3],
+    pub notice: [u8; 3],
+    pub paper: [u8; 3],
+    pub edge: [u8; 3],
+    pub pill: [u8; 3],
+    pub hover: [u8; 3],
+    pub shadow: [u8; 3],
+    pub shadow_alpha: f32,
+    pub chip_zh: [u8; 3],
+    pub chip_tr: [u8; 3],
 }
 pub const LIGHT: Palette = Palette {
     ink: [74, 49, 36],
@@ -121,7 +121,7 @@ pub enum InputMode {
     English,
     Translate,
 }
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mood {
     Peek,
     Blink,
@@ -273,7 +273,7 @@ pub fn sprite(mood: Mood) -> &'static RgbaImage {
 fn ready_image(cell: &OnceLock<Option<RgbaImage>>) -> Option<&RgbaImage> {
     cell.get().and_then(Option::as_ref)
 }
-fn sprite_ready(mood: Mood) -> Option<&'static RgbaImage> {
+pub fn sprite_ready(mood: Mood) -> Option<&'static RgbaImage> {
     ready_image(sprite_cell(mood))
 }
 pub fn warmup_pending() -> bool {
@@ -359,7 +359,7 @@ impl Canvas {
             }
         }
     }
-    fn round(&mut self, rect: [f32; 4], radius: f32, color: [u8; 3], alpha: f32) {
+    pub fn round(&mut self, rect: [f32; 4], radius: f32, color: [u8; 3], alpha: f32) {
         let [l, t, r, b] = rect;
         let radius = radius.min((r - l) * 0.5).min((b - t) * 0.5).max(0.0);
         let cx = (l + r) * 0.5;
