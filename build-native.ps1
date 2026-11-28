@@ -1,10 +1,15 @@
-param([string]$Version = '0.2.2')
+param([string]$Version = '0.2.2', [string]$CompatibleBrokerVersion)
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid package version' }
 $nativeRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dist\native'))
 $dest = [IO.Path]::GetFullPath((Join-Path $nativeRoot $Version))
 if (Test-Path -LiteralPath $dest) { throw "Versioned packages are immutable: $dest already exists. Use a new -Version." }
 Set-Location $PSScriptRoot
+if ($CompatibleBrokerVersion) {
+    if ($CompatibleBrokerVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $CompatibleBrokerVersion -eq $Version) { throw 'Expected a different compatible sibling package version' }
+    & "$PSScriptRoot\verify-native.ps1" -Version $CompatibleBrokerVersion
+    if (-not (Test-Path -LiteralPath "$nativeRoot\$CompatibleBrokerVersion\clay-rime-host.exe" -PathType Leaf)) { throw 'Compatible broker executable missing' }
+}
 New-Item -ItemType Directory -Force "$PSScriptRoot\.tools\tmp" | Out-Null
 $env:TEMP = "$PSScriptRoot\.tools\tmp"
 $env:TMP = $env:TEMP
@@ -13,12 +18,18 @@ if (Test-Path "$PSScriptRoot\.tools\cargo\bin\cargo.exe") {
     $env:RUSTUP_HOME = "$PSScriptRoot\.tools\rustup"
     $env:Path = "$env:CARGO_HOME\bin;$env:Path"
 }
-$crates = @('translation-client','translation-worker','rime-engine','rime-client','rime-host','native-tip','registrar')
-foreach ($crate in $crates) {
-    cargo test --manifest-path "$crate\Cargo.toml" --locked
-    if ($LASTEXITCODE -ne 0) { throw "$crate tests failed" }
-    cargo build --release --manifest-path "$crate\Cargo.toml" --locked
-    if ($LASTEXITCODE -ne 0) { throw "$crate release build failed" }
+$oldBrokerVersion = $env:CLAY_COMPATIBLE_BROKER_VERSION
+try {
+    $env:CLAY_COMPATIBLE_BROKER_VERSION = if ($CompatibleBrokerVersion) { $CompatibleBrokerVersion } else { $null }
+    $crates = @('translation-client','translation-worker','rime-engine','rime-client','rime-host','native-tip','registrar')
+    foreach ($crate in $crates) {
+        cargo test --manifest-path "$crate\Cargo.toml" --locked
+        if ($LASTEXITCODE -ne 0) { throw "$crate tests failed" }
+        cargo build --release --manifest-path "$crate\Cargo.toml" --locked
+        if ($LASTEXITCODE -ne 0) { throw "$crate release build failed" }
+    }
+} finally {
+    $env:CLAY_COMPATIBLE_BROKER_VERSION = $oldBrokerVersion
 }
 $stage = [IO.Path]::GetFullPath((Join-Path $nativeRoot ('.staging-' + $Version + '-' + [Guid]::NewGuid().ToString('N'))))
 # Before moving a directory tree, resolve and constrain both absolute paths.
@@ -38,6 +49,9 @@ Copy-Item -LiteralPath "$PSScriptRoot\vendor\rime\LICENSE.txt" -Destination "$st
 Copy-Item -LiteralPath "$PSScriptRoot\vendor\SOURCES.md" -Destination "$stage\licenses\SOURCES.md"
 Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination "$stage\README.md"
 Set-Content -LiteralPath "$stage\VERSION.txt" -Value $Version -Encoding utf8
+if ($CompatibleBrokerVersion) {
+    Set-Content -LiteralPath "$stage\BROKER-VERSION.txt" -Value $CompatibleBrokerVersion -Encoding utf8
+}
 $hashes = Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName | ForEach-Object {
     $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $relative = $_.FullName.Substring($stage.Length + 1).Replace('\','/')

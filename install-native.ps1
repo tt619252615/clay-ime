@@ -2,6 +2,9 @@ param([switch]$Uninstall, [switch]$Status, [switch]$RequestElevation, [string]$V
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid package version' }
 $package = Join-Path $PSScriptRoot "dist\native\$Version"
+if (-not $Status -and (Test-Path -LiteralPath (Join-Path $package 'BROKER-VERSION.txt'))) {
+    throw 'This compatible TIP package uses an existing broker. Use switch-compatible-tip.ps1; for uninstall use the matching broker package.'
+}
 $registrar = Join-Path $package 'clay-registrar.exe'
 if (-not (Test-Path -LiteralPath $registrar)) { throw 'Native package missing. Run build-native.ps1 first.' }
 $expectedSid = ((& $registrar --user-sid) | Out-String).Trim()

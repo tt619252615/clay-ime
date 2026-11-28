@@ -154,6 +154,9 @@ pub struct SelectionView {
     pub to_chinese: bool,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// Ctrl+Enter on just-typed Chinese (replaced automatically) rather than
+    /// a Ctrl+Alt+T selection (replaced on Enter).
+    pub run: bool,
 }
 impl SelectionView {
     pub fn pending(&self) -> bool {
@@ -608,6 +611,9 @@ pub struct Skin {
     pub error_hint: bool,
     /// Follow Windows dark app mode.
     pub dark: bool,
+    /// settings.json "commit_on_select": Space outputs Chinese at once instead
+    /// of adding it to the draft.
+    pub direct_commit: bool,
     /// Pointer hover; only interactive targets are kept.
     pub hovered: Option<Hit>,
     pub selection: Option<SelectionView>,
@@ -637,6 +643,7 @@ impl Skin {
             mode_hint: false,
             error_hint: false,
             dark: false,
+            direct_commit: false,
             hovered: None,
             selection: None,
             revision: 0,
@@ -751,9 +758,12 @@ impl Skin {
             self.status.clone()
         } else if self.mode_hint {
             match self.input_mode {
-                InputMode::Translate => "输入中文，Ctrl+Enter 译成英文 · Esc 退出",
+                InputMode::Translate => "空格选词留在草稿 · Ctrl+Enter 翻译",
                 InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译",
-                InputMode::Chinese => "Ctrl+Enter 拼音译英 · 选中文字 Ctrl+Alt+T 翻译",
+                InputMode::Chinese if self.direct_commit => {
+                    "空格选词上屏 · 打完拼音 Ctrl+Enter 不选词直接译英"
+                }
+                InputMode::Chinese => "选词进草稿 · Enter 上屏 · Ctrl+Enter 译成英文",
             }
             .into()
         } else if self.mood == Mood::Thinking {
@@ -768,8 +778,11 @@ impl Skin {
     }
     fn selection_hint(&self) -> String {
         match &self.selection {
+            Some(view) if view.pending() && view.run => "Esc 停止，中文保留".into(),
             Some(view) if view.pending() => "Esc 停止".into(),
+            Some(view) if view.error.is_some() && view.run => "Ctrl+Enter 重试 · Esc 关闭".into(),
             Some(view) if view.error.is_some() => "Ctrl+Alt+T 重试 · Esc 关闭".into(),
+            Some(view) if view.run => "Esc 停止，中文保留".into(),
             _ => "Enter 替换选中文字 · Ctrl+C 复制 · Esc 关闭".into(),
         }
     }
@@ -781,11 +794,22 @@ impl Skin {
             InputMode::Translate if self.candidates.is_empty() => {
                 "Ctrl+Enter 译成英文 · Enter 中文上屏 · Esc 取消".into()
             }
-            InputMode::Translate => "空格选词 · Ctrl+Enter 译成英文 · Enter 原样上屏".into(),
-            _ if self.candidates.is_empty() => "Enter 上屏 · Esc 取消".into(),
-            _ if self.raw_preview.is_empty() => "空格选词 · Ctrl+Enter 译成英文".into(),
+            InputMode::Translate => "空格选词加入草稿 · Ctrl+Enter 译成英文".into(),
+            // English written inside the draft after a Shift tap.
+            InputMode::English => "Shift 回中文 · Enter 上屏 · Ctrl+Enter 英文上屏".into(),
+            _ if self.candidates.is_empty() => {
+                "Enter 中文上屏 · Ctrl+Enter 英文上屏 · Shift 写英文".into()
+            }
+            _ if self.raw_preview.is_empty() => {
+                "空格选词 · Enter 中文上屏 · Ctrl+Enter 英文上屏".into()
+            }
             _ => format!(
-                "空格选词 · Enter 输出 {} · Ctrl+Enter 译英",
+                "{} · Enter 输出 {} · Ctrl+Enter 直接译英",
+                if self.direct_commit {
+                    "空格上屏"
+                } else {
+                    "空格选词"
+                },
                 shorten(&self.raw_preview, 14)
             ),
         }
@@ -843,7 +867,7 @@ impl Skin {
             g.chip_text = match self.input_mode {
                 InputMode::Chinese => "中",
                 InputMode::English => "英",
-                InputMode::Translate => "中→英",
+                InputMode::Translate => "翻译草稿",
             };
             let chip_w = raster.measure(g.chip_text, px(CHIP_PX), false) as f32 + p(12.0);
             let preedit_w = raster.measure(&self.text, px(PREEDIT_PX), false) as f32;
@@ -1534,7 +1558,7 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.text = if scenario == "english" {
                 "英文输入"
             } else {
-                "翻译输入 · 中→英"
+                "翻译草稿 · 中→英"
             }
             .into();
         }
@@ -1560,6 +1584,16 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
                         .into(),
                 ),
                 error: None,
+                run: false,
+            });
+        }
+        "run-pending" => {
+            skin.mood = Mood::Thinking;
+            skin.since = Instant::now() - std::time::Duration::from_secs(1);
+            skin.selection = Some(SelectionView {
+                source: "我稍后把会议纪要发给你，有问题随时找我。".into(),
+                run: true,
+                ..Default::default()
             });
         }
         "selection-pending" => {
@@ -1591,9 +1625,26 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.raw_preview = "我稍后把文件发给你shijie".into();
             skin.has_next_page = true;
         }
+        "english-draft" => {
+            // Shift tapped inside a draft: English joins the same draft.
+            skin.input_mode = InputMode::English;
+            skin.text = "我明天用 Python".into();
+        }
         "draft" => {
             skin.input_mode = InputMode::Translate;
             skin.text = "我稍后把文件发给你".into();
+        }
+        "chinese-draft" => {
+            // Default Chinese: selections stay in the draft until Enter/Ctrl+Enter.
+            skin.text = "我明天三点kai hui".into();
+            skin.candidates = vec![
+                "开会".into(),
+                "开回".into(),
+                "凯辉".into(),
+                "开".into(),
+                "凯".into(),
+            ];
+            skin.has_next_page = true;
         }
         "long" => {
             skin.text = "wo jin tian xia wu qu kai hui".into();
@@ -1767,6 +1818,15 @@ mod tests {
     fn enter_hint_previews_the_raw_letters() {
         let skin = preview_skin("candidate", 1.0);
         assert!(skin.hint().contains("Enter 输出 nihao"));
+        assert!(skin.hint().contains("Ctrl+Enter 直接译英"));
+        let mut draft = preview_skin("chinese-draft", 1.0);
+        assert!(draft.hint().contains("Enter 中文上屏"));
+        assert!(draft.hint().contains("Ctrl+Enter 英文上屏"));
+        draft.candidates.clear();
+        assert!(draft.hint().contains("Shift 写英文"));
+        let english = preview_skin("english-draft", 1.0);
+        assert!(english.hint().starts_with("Shift 回中文"));
+        assert!(english.hint().contains("Ctrl+Enter 英文上屏"));
         let mut translate = preview_skin("translate", 1.0);
         assert!(translate.hint().contains("Ctrl+Enter 译成英文"));
         translate.status = "无法连接本机 Ollama".into();

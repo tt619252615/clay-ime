@@ -10,10 +10,13 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 /// Ollama keeps a model loaded for `keep_alive` (5 min); do not re-warm sooner.
 const WARM_INTERVAL: Duration = Duration::from_secs(240);
+/// Someone who translated this recently is likely to translate the next draft.
+const RECENT_USE: Duration = Duration::from_secs(15 * 60);
 
 pub struct TranslationWorker {
     pending: Option<(u64, clay_translation_client::TranslationJob)>,
     warmed: Option<Instant>,
+    used: Option<Instant>,
 }
 
 impl TranslationWorker {
@@ -21,6 +24,7 @@ impl TranslationWorker {
         Self {
             pending: None,
             warmed: None,
+            used: None,
         }
     }
     /// Fire-and-forget model load. Sends no user text; failures are ignored
@@ -32,6 +36,14 @@ impl TranslationWorker {
         if let Ok(worker) = Self::worker_path() {
             self.warmed = Some(Instant::now());
             clay_translation_client::warm_up(worker);
+        }
+    }
+    /// A new draft starts: keep the model loaded while the user is translating
+    /// (a request in the last 15 minutes), so Ctrl+Enter does not also pay the
+    /// load time. Never loads the model for someone who only types Chinese.
+    pub fn keep_warm(&mut self) {
+        if self.used.is_some_and(|at| at.elapsed() < RECENT_USE) {
+            self.warm_up();
         }
     }
     pub fn start(&mut self, generation: u64, text: String) -> Result<(), String> {
@@ -46,6 +58,7 @@ impl TranslationWorker {
     ) -> Result<(), String> {
         let worker = Self::worker_path()?;
         self.warmed = Some(Instant::now());
+        self.used = self.warmed;
         let target = if to_chinese {
             clay_translation_client::Target::Chinese
         } else {
