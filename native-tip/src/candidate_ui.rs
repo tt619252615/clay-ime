@@ -1,9 +1,14 @@
 //! A transparent, non-activating candidate strip. No text input or standalone panel.
 //! Layout and painting live in skin.rs; this file owns the Win32 window, its
-//! placement next to the composition, and the GDI text rasterizer.
+//! placement next to the composition, and the status reports to the desktop
+//! mascot (clay-mascot.exe), which draws Taotao on the desktop by itself.
+#[path = "gdi.rs"]
+mod gdi;
 #[path = "skin.rs"]
 mod skin;
-use skin::{Canvas, Hit, Mood, Preferences, Skin, TextRaster};
+use crate::mascot_protocol::{self as protocol, Activity, Report};
+use gdi::{dib, Gdi};
+use skin::{Hit, Mood, Preferences, Skin};
 pub use skin::{InputMode, SelectionView};
 use std::{sync::OnceLock, time::Instant};
 use windows_sys::Win32::{
@@ -15,7 +20,7 @@ use windows_sys::Win32::{
 
 /// Posted to the owner (the TIP's message window) when the user clicks the
 /// card. WPARAM is a `UiAction` code, LPARAM the candidate index.
-pub const WM_CLAY_UI: u32 = WM_APP + 0x31;
+pub const WM_CLAY_UI: u32 = protocol::WM_CLAY_UI;
 /// winuser.h; windows-sys files it under UI::Controls, which is not enabled here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +30,8 @@ pub enum UiAction {
     NextPage,
     /// Click on the selection-translation result: replace the selection.
     Accept,
+    /// Click on the desktop mascot's 中/英 badge.
+    ToggleMode,
 }
 impl UiAction {
     fn encode(self) -> (WPARAM, LPARAM) {
@@ -33,6 +40,7 @@ impl UiAction {
             Self::PrevPage => (2, 0),
             Self::NextPage => (3, 0),
             Self::Accept => (4, 0),
+            Self::ToggleMode => (protocol::UI_TOGGLE_MODE, 0),
         }
     }
     pub fn decode(wparam: usize, lparam: isize) -> Option<Self> {
@@ -41,6 +49,7 @@ impl UiAction {
             2 => Some(Self::PrevPage),
             3 => Some(Self::NextPage),
             4 => Some(Self::Accept),
+            5 => Some(Self::ToggleMode),
             _ => None,
         }
     }
@@ -143,6 +152,7 @@ struct Content {
 pub struct CandidateUi {
     hwnd: HWND,
     content: Box<Content>,
+    pet: MascotLink,
 }
 impl CandidateUi {
     pub fn new() -> Self {
@@ -167,14 +177,25 @@ impl CandidateUi {
                 tracking_leave: false,
                 theme_checked: None,
             }),
+            pet: MascotLink::new(),
         }
     }
     pub fn set_input_mode(&mut self, mode: InputMode) {
         self.content.skin.input_mode = mode;
+        self.pet.set_mode(mode);
     }
     /// Window that receives click actions (`WM_CLAY_UI`).
     pub fn set_owner(&mut self, owner: HWND) {
         self.content.owner = owner;
+        self.pet.data.owner = owner as usize;
+    }
+    /// Clay was activated on this thread: report to the desktop mascot
+    /// whenever this thread's window is in the foreground.
+    pub fn pet_activate(&mut self) {
+        self.pet.activate();
+    }
+    pub fn pet_deactivate(&mut self) {
+        self.pet.deactivate();
     }
     /// Without a composition there is no fresh text extent: prefer the system
     /// caret of the focused window over a stale anchor from an earlier edit.
@@ -200,6 +221,7 @@ impl CandidateUi {
         }
     }
     pub fn flash_input_mode_hint(&mut self, mode: InputMode) {
+        self.pet.set_mode(mode);
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
         skin.selection = None;
@@ -219,6 +241,7 @@ impl CandidateUi {
     }
     /// Short structural error hint, never an input field or document-text popup.
     pub fn flash_error(&mut self, title: &str, action: &str) {
+        self.pet.set_activity(Activity::Failed, false);
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
         skin.selection = None;
@@ -262,6 +285,23 @@ impl CandidateUi {
             skin.mood = mood;
             skin.since = Instant::now();
         }
+        let typed = skin.text != text;
+        // Translation errors end in "重试" (retry); a stop by Esc is not one.
+        let failed = !status.starts_with("已停止")
+            && ["重试", "失败", "未返回", "中断"]
+                .iter()
+                .any(|word| status.contains(word));
+        self.pet.set_activity(
+            if mood == Mood::Thinking {
+                Activity::Translating
+            } else if failed {
+                Activity::Failed
+            } else {
+                Activity::Typing
+            },
+            typed,
+        );
+        let skin = &mut self.content.skin;
         if skin.candidates != candidates {
             // A new list starts on its highlighted entry instead of sliding to it.
             skin.highlight_position = skin.highlighted as f32;
@@ -286,6 +326,15 @@ impl CandidateUi {
             skin.mood = mood;
             skin.since = Instant::now();
         }
+        let activity = if view.pending() {
+            Activity::Translating
+        } else if view.error.is_some() {
+            Activity::Failed
+        } else {
+            Activity::Done
+        };
+        self.pet.set_activity(activity, false);
+        let skin = &mut self.content.skin;
         skin.candidates.clear();
         skin.status.clear();
         skin.selection = Some(view);
@@ -293,6 +342,7 @@ impl CandidateUi {
     }
     /// Short non-activating completion badge; contains no input text.
     pub fn flash_success(&mut self, title: &str) {
+        self.pet.set_activity(Activity::Done, false);
         let skin = &mut self.content.skin;
         skin.selection = None;
         skin.error_hint = false;
@@ -366,6 +416,13 @@ impl CandidateUi {
         }
     }
     pub fn hide(&mut self) {
+        // The draft was committed or cancelled: back to idle with a little nod.
+        if matches!(
+            self.pet.data.activity,
+            Activity::Typing | Activity::Translating
+        ) {
+            self.pet.set_activity(Activity::Idle, true);
+        }
         self.content.visible = false;
         self.content.pressed = None;
         self.content.skin.hovered = None;
@@ -387,6 +444,174 @@ impl Drop for CandidateUi {
             }
         }
     }
+}
+// --------------------------------------------------- desktop mascot reports
+/// `"desktop_mascot": false` in settings.json turns the desktop mascot off.
+fn desktop_mascot_enabled() -> bool {
+    settings()
+        .and_then(|s| s["desktop_mascot"].as_bool())
+        .unwrap_or(true)
+}
+struct LinkData {
+    enabled: bool,
+    active: bool,
+    /// The foreground window belongs to this thread.
+    foreground: bool,
+    /// TIP message window (receives the badge's 中/英 toggle).
+    owner: usize,
+    hook: usize,
+    english: bool,
+    activity: Activity,
+}
+/// Tells clay-mascot.exe what Clay is doing on this thread, while this
+/// thread's window is in the foreground. Fire-and-forget posted messages:
+/// a missing or busy mascot never slows typing.
+pub struct MascotLink {
+    data: Box<LinkData>,
+}
+thread_local! {
+    static LINKS: std::cell::RefCell<Vec<(usize, *mut LinkData)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+impl MascotLink {
+    fn new() -> Self {
+        Self {
+            data: Box::new(LinkData {
+                enabled: desktop_mascot_enabled(),
+                active: false,
+                foreground: false,
+                owner: 0,
+                hook: 0,
+                english: false,
+                activity: Activity::Idle,
+            }),
+        }
+    }
+    fn set_mode(&mut self, mode: InputMode) {
+        // A running translation keeps the badge of the normal mode.
+        let english = match mode {
+            InputMode::Chinese => false,
+            InputMode::English => true,
+            InputMode::Translate => return,
+        };
+        if english != self.data.english {
+            self.data.english = english;
+            unsafe { link_send(&self.data, true, false, false) };
+        }
+    }
+    fn set_activity(&mut self, activity: Activity, poke: bool) {
+        if activity != self.data.activity || poke {
+            self.data.activity = activity;
+            unsafe { link_send(&self.data, poke, false, false) };
+        }
+    }
+    fn activate(&mut self) {
+        let data = &mut *self.data;
+        if !data.enabled || data.active {
+            return;
+        }
+        data.active = true;
+        unsafe {
+            use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                Some(link_foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            data.hook = hook as usize;
+            if !hook.is_null() {
+                let pointer = &mut *data as *mut LinkData;
+                LINKS.with(|links| links.borrow_mut().push((hook as usize, pointer)));
+            }
+            link_follow_foreground(data);
+        }
+    }
+    fn deactivate(&mut self) {
+        let data = &mut *self.data;
+        if data.active && data.foreground {
+            unsafe { link_send(data, false, false, true) };
+        }
+        data.active = false;
+        data.foreground = false;
+        if data.hook != 0 {
+            let hook = std::mem::take(&mut data.hook);
+            LINKS.with(|links| links.borrow_mut().retain(|(h, _)| *h != hook));
+            unsafe {
+                windows_sys::Win32::UI::Accessibility::UnhookWinEvent(hook as _);
+            }
+        }
+    }
+}
+impl Drop for MascotLink {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
+}
+unsafe fn link_send(data: &LinkData, poke: bool, focus: bool, gone: bool) {
+    if !data.enabled || !data.active || !(data.foreground || gone) {
+        return;
+    }
+    let class = wide(protocol::MASCOT_CLASS);
+    let mascot = FindWindowW(class.as_ptr(), std::ptr::null());
+    if mascot.is_null() {
+        return;
+    }
+    let report = Report {
+        english: data.english,
+        activity: data.activity,
+        poke,
+        focus,
+        gone,
+    };
+    PostMessageW(
+        mascot,
+        protocol::WM_CLAY_MASCOT,
+        report.encode(),
+        data.owner as isize,
+    );
+}
+/// The foreground window belongs to this thread, so this Clay is the input
+/// method the user is typing with.
+unsafe fn link_foreground_is_ours() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let foreground = GetForegroundWindow();
+    !foreground.is_null()
+        && GetWindowThreadProcessId(foreground, std::ptr::null_mut()) == GetCurrentThreadId()
+}
+unsafe fn link_follow_foreground(data: &mut LinkData) {
+    let ours = data.active && link_foreground_is_ours();
+    if ours && !data.foreground {
+        data.foreground = true;
+        link_send(data, false, true, false);
+    } else if !ours {
+        data.foreground = false;
+    }
+}
+unsafe extern "system" fn link_foreground_changed(
+    hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let data = LINKS.with(|links| {
+            links.try_borrow().ok().and_then(|links| {
+                links
+                    .iter()
+                    .find(|(h, _)| *h == hook as usize)
+                    .map(|(_, data)| *data)
+            })
+        });
+        if let Some(data) = data {
+            link_follow_foreground(&mut *data);
+        }
+    }));
 }
 unsafe fn layout(hwnd: HWND, data: &mut Content) {
     let (ax, atop, abottom) = data.anchor.unwrap_or_else(|| {
@@ -584,148 +809,6 @@ unsafe fn mouse(hwnd: HWND, data: &mut Content, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         _ => (),
-    }
-}
-unsafe fn dib(width: i32, height: i32) -> (HDC, HBITMAP, HGDIOBJ, *mut u8) {
-    let dc = CreateCompatibleDC(std::ptr::null_mut());
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    let mut bits = std::ptr::null_mut();
-    let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-    let old = SelectObject(dc, bitmap);
-    (dc, bitmap, old, bits as *mut u8)
-}
-/// Grayscale coverage at 2x avoids jagged small glyphs on a layered window.
-/// ClearType's RGB fringes cannot be safely composited onto transparency.
-const RASTER_SCALE: i32 = 2;
-unsafe fn font(height: i32, bold: bool) -> HFONT {
-    CreateFontW(
-        -height * RASTER_SCALE,
-        0,
-        0,
-        0,
-        if bold { 600 } else { 400 },
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        ANTIALIASED_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        wide("Microsoft YaHei UI").as_ptr(),
-    )
-}
-unsafe fn measure(value: &str, height: i32, bold: bool) -> i32 {
-    if value.is_empty() {
-        return 0;
-    }
-    let dc = CreateCompatibleDC(std::ptr::null_mut());
-    let font = font(height, bold);
-    let old_font = SelectObject(dc, font);
-    let utf16: Vec<u16> = value.encode_utf16().collect();
-    let mut size = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(dc, utf16.as_ptr(), utf16.len() as i32, &mut size);
-    SelectObject(dc, old_font);
-    DeleteObject(font);
-    DeleteDC(dc);
-    (size.cx + RASTER_SCALE - 1) / RASTER_SCALE
-}
-#[allow(clippy::too_many_arguments)]
-unsafe fn text(
-    canvas: &mut Canvas,
-    value: &str,
-    rect: [i32; 4],
-    height: i32,
-    color: [u8; 3],
-    bold: bool,
-    align: u32,
-) {
-    let [l, t, r, b] = rect;
-    let w = (r - l).max(1);
-    let h = (b - t).max(1);
-    let rw = w * RASTER_SCALE;
-    let rh = h * RASTER_SCALE;
-    let (dc, bitmap, old, bits) = dib(rw, rh);
-    if bits.is_null() {
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        return;
-    }
-    std::ptr::write_bytes(bits, 0, (rw * rh * 4) as usize);
-    let font = font(height, bold);
-    let old_font = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, 0x00ffffff);
-    let mut bounds = RECT {
-        left: 0,
-        top: 0,
-        right: rw,
-        bottom: rh,
-    };
-    let mut utf16 = wide(value);
-    DrawTextW(
-        dc,
-        utf16.as_mut_ptr(),
-        (utf16.len() - 1) as i32,
-        &mut bounds,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align,
-    );
-    GdiFlush();
-    let mask = std::slice::from_raw_parts(bits, (rw * rh * 4) as usize);
-    let samples = (RASTER_SCALE * RASTER_SCALE) as f32 * 255.0;
-    for y in 0..h {
-        for x in 0..w {
-            let mut coverage = 0u32;
-            for dy in 0..RASTER_SCALE {
-                for dx in 0..RASTER_SCALE {
-                    let i = (((y * RASTER_SCALE + dy) * rw + x * RASTER_SCALE + dx) * 4) as usize;
-                    coverage += mask[i].max(mask[i + 1]).max(mask[i + 2]) as u32;
-                }
-            }
-            if coverage > 0 {
-                canvas.over(l + x, t + y, color, coverage as f32 / samples);
-            }
-        }
-    }
-    SelectObject(dc, old_font);
-    DeleteObject(font);
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-}
-struct Gdi;
-impl TextRaster for Gdi {
-    fn measure(&mut self, value: &str, px: i32, bold: bool) -> i32 {
-        unsafe { measure(value, px, bold) }
-    }
-    fn draw(
-        &mut self,
-        canvas: &mut Canvas,
-        value: &str,
-        rect: [i32; 4],
-        px: i32,
-        color: [u8; 3],
-        bold: bool,
-        center: bool,
-    ) {
-        unsafe {
-            text(
-                canvas,
-                value,
-                rect,
-                px,
-                color,
-                bold,
-                if center { DT_CENTER } else { DT_LEFT },
-            )
-        }
     }
 }
 unsafe fn render(hwnd: HWND, data: &mut Content) {

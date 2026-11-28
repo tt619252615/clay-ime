@@ -1,0 +1,1080 @@
+//! Desktop Taotao: a small mascot that lives on the desktop. She sits on a
+//! status plate (中/英 badge + what the input method is doing) and moves with
+//! it: a hop per keystroke, holding the Enter key while translating, waving
+//! when English lands. While nothing is being typed she has a life of her
+//! own: every few seconds a different little action (wave, hop, sway, look
+//! around, think, hum, stretch), and now and then a nap.
+//!
+//! Pure model, layout and painting like the input method's skin.rs;
+//! main.rs owns the window. Pixels are premultiplied BGRA.
+use super::protocol::Activity;
+use super::skin::{
+    sprite_ready, wave_mix, Canvas, InputMode, Mood, Palette, TextRaster, DARK, LIGHT,
+};
+use image::{imageops::FilterType, RgbaImage};
+use std::time::{Duration, Instant};
+
+// Geometry in DIPs (scaled by monitor DPI).
+const MARGIN: f32 = 8.0; // transparent space for the soft shadow
+const SPRITE_W: f32 = 80.0;
+const SPRITE_ASPECT: f32 = 0.7; // reserved height / width of the frames
+const SPRITE_REST: f32 = 0.22; // part of the sprite resting on the plate
+const BUBBLE_H: f32 = 18.0; // room above the head for bubbles, notes, "z"
+const PLATE_W: f32 = 176.0;
+const PLATE_H: f32 = 30.0;
+const BADGE: f32 = 22.0;
+const CLOSE: f32 = 16.0;
+const AVATAR: f32 = 44.0;
+const TEXT_PX: f32 = 12.0;
+const BADGE_PX: f32 = 12.0;
+
+const HOP_SECONDS: f32 = 0.3;
+const DONE_SECONDS: f32 = 1.6;
+const FAILED_SECONDS: f32 = 3.0;
+const BLINK_PERIOD: f32 = 4.2;
+/// Idle this long and naps become likely.
+const NAP_AFTER: f32 = 150.0;
+
+/// A little idle action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Antic {
+    Wave,
+    Hop,
+    Sway,
+    Look,
+    Think,
+    Hum,
+    Stretch,
+    Nap,
+}
+impl Antic {
+    const AWAKE: [Antic; 7] = [
+        Antic::Wave,
+        Antic::Hop,
+        Antic::Sway,
+        Antic::Look,
+        Antic::Think,
+        Antic::Hum,
+        Antic::Stretch,
+    ];
+    fn seconds(self) -> f32 {
+        match self {
+            Antic::Wave => 1.6,
+            Antic::Hop => 0.9,
+            Antic::Sway => 2.4,
+            Antic::Look => 2.6,
+            Antic::Think => 2.6,
+            Antic::Hum => 3.4,
+            Antic::Stretch => 1.4,
+            Antic::Nap => 45.0,
+        }
+    }
+    /// What the plate says meanwhile.
+    fn line(self) -> &'static str {
+        match self {
+            Antic::Wave => "嗨～",
+            Antic::Hop => "蹦一蹦",
+            Antic::Sway => "晃呀晃",
+            Antic::Look => "那边是什么",
+            Antic::Think => "想点什么呢",
+            Antic::Hum => "哼歌中",
+            Antic::Stretch => "伸个懒腰",
+            Antic::Nap => "打盹中",
+        }
+    }
+}
+
+/// What the pointer is over, in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PetHit {
+    /// Taotao herself: pat (wave back), or expand when collapsed.
+    Sprite,
+    /// 中/英 badge: switch input mode.
+    Badge,
+    /// "–" on the plate: collapse to a small avatar.
+    Collapse,
+    /// Rest of the plate: drag handle.
+    Plate,
+    Outside,
+}
+
+pub struct Pet {
+    pub scale: f32,
+    pub dark: bool,
+    pub animations: bool,
+    /// Chinese or English badge.
+    pub mode: InputMode,
+    pub collapsed: bool,
+    pub hovered: Option<PetHit>,
+    activity: Activity,
+    since: Instant,
+    /// Last keystroke or commit: hop, and the idle clock.
+    poked: Instant,
+    antic: Option<(Antic, Instant)>,
+    next_antic: Instant,
+    last_antic: Option<Antic>,
+    rng: u64,
+    sprites: Vec<(Mood, u32, RgbaImage)>,
+}
+
+impl Pet {
+    pub fn new(animations: bool, seed: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            scale: 1.0,
+            dark: false,
+            animations,
+            mode: InputMode::Chinese,
+            collapsed: false,
+            hovered: None,
+            activity: Activity::Idle,
+            since: now,
+            poked: now,
+            antic: None,
+            next_antic: now + Duration::from_secs(4),
+            last_antic: None,
+            rng: seed | 1,
+            sprites: vec![],
+        }
+    }
+    fn palette(&self) -> &'static Palette {
+        if self.dark {
+            &DARK
+        } else {
+            &LIGHT
+        }
+    }
+    fn p(&self, value: f32) -> f32 {
+        value * self.scale
+    }
+    fn random(&mut self) -> u64 {
+        // xorshift64: plenty for picking the next idle action.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+
+    // ------------------------------------------------------------ state
+    pub fn set_mode(&mut self, english: bool) {
+        let mode = if english {
+            InputMode::English
+        } else {
+            InputMode::Chinese
+        };
+        if mode != self.mode {
+            self.mode = mode;
+            self.poke();
+        }
+    }
+    pub fn set_activity(&mut self, activity: Activity) {
+        if activity != self.activity {
+            self.activity = activity;
+            self.since = Instant::now();
+            if activity != Activity::Idle {
+                self.antic = None;
+            }
+        }
+    }
+    /// A keystroke reached the draft (or it was committed): small hop, and
+    /// she wakes up from a nap.
+    pub fn poke(&mut self) {
+        let now = Instant::now();
+        self.poked = now;
+        self.antic = None;
+        self.next_antic = now + Duration::from_secs(8);
+    }
+    /// Patted: wave back.
+    pub fn greet(&mut self) {
+        let now = Instant::now();
+        self.antic = Some((Antic::Wave, now));
+        self.next_antic = now + Duration::from_secs(10);
+    }
+    /// Done/Failed are shown briefly, then she is idle again.
+    pub fn activity(&self) -> Activity {
+        let elapsed = self.since.elapsed().as_secs_f32();
+        match self.activity {
+            Activity::Done if elapsed > DONE_SECONDS => Activity::Idle,
+            Activity::Failed if elapsed > FAILED_SECONDS => Activity::Idle,
+            other => other,
+        }
+    }
+    /// Current idle action and how far into it she is.
+    fn antic(&self) -> Option<(Antic, f32)> {
+        self.antic.and_then(|(antic, at)| {
+            let t = at.elapsed().as_secs_f32();
+            (t < antic.seconds()).then_some((antic, t))
+        })
+    }
+    fn dozing(&self) -> bool {
+        matches!(self.antic(), Some((Antic::Nap, _)))
+    }
+    /// Advance her idle life; call before painting.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some((antic, at)) = self.antic {
+            if at.elapsed().as_secs_f32() >= antic.seconds() {
+                self.antic = None;
+                self.last_antic = Some(antic);
+                let pause = 6 + self.random() % 9;
+                self.next_antic = now + Duration::from_secs(pause);
+                if antic == Antic::Nap {
+                    // Waking up: a good stretch.
+                    self.antic = Some((Antic::Stretch, now));
+                }
+            }
+        }
+        let free = self.animations
+            && self.antic.is_none()
+            && self.activity() == Activity::Idle
+            && self.hovered.is_none()
+            && now >= self.next_antic;
+        if !free {
+            return;
+        }
+        let idle = self.poked.elapsed().as_secs_f32();
+        let antic = if idle > NAP_AFTER && self.random() % 3 == 0 {
+            Antic::Nap
+        } else {
+            loop {
+                let pick = Antic::AWAKE[(self.random() % Antic::AWAKE.len() as u64) as usize];
+                if Some(pick) != self.last_antic {
+                    break pick;
+                }
+            }
+        };
+        self.antic = Some((antic, now));
+    }
+
+    // ---------------------------------------------------------- motion
+    fn hop(&self) -> f32 {
+        if !self.animations {
+            return 0.0;
+        }
+        let t = self.poked.elapsed().as_secs_f32();
+        let poke = if t < HOP_SECONDS {
+            (t / HOP_SECONDS * std::f32::consts::PI).sin()
+        } else {
+            0.0
+        };
+        let antic = match self.antic() {
+            Some((Antic::Hop, t)) => (t / 0.45 * std::f32::consts::PI).sin().abs() * 1.3,
+            _ => 0.0,
+        };
+        poke.max(antic)
+    }
+    /// Sideways offset in DIPs.
+    fn sway(&self) -> f32 {
+        match self.antic() {
+            Some((Antic::Sway, t)) => {
+                let envelope = (t / Antic::Sway.seconds() * std::f32::consts::PI).sin();
+                (t * std::f32::consts::TAU / 1.2).sin() * 3.0 * envelope
+            }
+            Some((Antic::Hum, t)) => (t * std::f32::consts::TAU / 1.7).sin() * 1.5,
+            _ => 0.0,
+        }
+    }
+    /// Vertical squash and stretch.
+    fn stretch(&self) -> f32 {
+        match self.antic() {
+            Some((Antic::Stretch, t)) if t < 0.7 => {
+                1.0 + 0.07 * (t / 0.7 * std::f32::consts::PI).sin()
+            }
+            Some((Antic::Stretch, t)) => {
+                1.0 - 0.035 * ((t - 0.7) / 0.7 * std::f32::consts::PI).sin()
+            }
+            _ => 1.0,
+        }
+    }
+    /// Looking the other way.
+    fn mirrored(&self) -> bool {
+        matches!(self.antic(), Some((Antic::Look, t)) if (0.3..2.2).contains(&t))
+    }
+    fn wave_amount(&self) -> Option<f32> {
+        match (self.antic(), self.activity()) {
+            (Some((Antic::Wave, t)), _) => Some(wave_mix(t % 0.8)),
+            (_, Activity::Done) if self.animations => {
+                Some(wave_mix(self.since.elapsed().as_secs_f32()))
+            }
+            _ => None,
+        }
+    }
+    /// Short motion in progress: render at full frame rate.
+    fn moving(&self) -> bool {
+        self.animations
+            && (self.poked.elapsed().as_secs_f32() < HOP_SECONDS
+                || matches!(self.antic(), Some((antic, _)) if antic != Antic::Nap)
+                || (self.activity() == Activity::Done && self.since.elapsed().as_secs_f32() < 0.8))
+    }
+    /// Timer interval the window should use now.
+    pub fn tick_ms(&self) -> u32 {
+        if self.moving() {
+            33
+        } else if self.animations && self.activity() == Activity::Translating {
+            120
+        } else if self.animations && self.dozing() {
+            160
+        } else if self.animations {
+            // Sleep until the next blink starts or ends, or the next action.
+            let phase = self.poked.elapsed().as_secs_f32() % BLINK_PERIOD;
+            let start = BLINK_PERIOD - 0.14;
+            let wait = if phase < start {
+                start - phase
+            } else {
+                BLINK_PERIOD - phase
+            };
+            let until_antic = self
+                .next_antic
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32();
+            ((wait.min(until_antic) * 1000.0).ceil() as u32 + 5).clamp(16, 400)
+        } else {
+            400
+        }
+    }
+    /// Changes whenever the next frame would look different; the window only
+    /// repaints then.
+    pub fn frame_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let elapsed = self.since.elapsed().as_secs_f32();
+        (
+            self.activity(),
+            self.frame_mood(),
+            self.status(),
+            self.hovered,
+            self.mode == InputMode::English,
+            self.collapsed,
+            self.dark,
+            self.scale.to_bits(),
+            self.sprites_ready(),
+            self.antic().map(|(antic, _)| antic),
+        )
+            .hash(&mut h);
+        if self.moving() {
+            ((self.poked.elapsed().as_secs_f32() * 30.0) as u32).hash(&mut h);
+            ((elapsed * 30.0) as u32).hash(&mut h);
+            if let Some((_, t)) = self.antic() {
+                ((t * 30.0) as u32).hash(&mut h);
+            }
+        } else if self.animations && self.activity() == Activity::Translating {
+            ((elapsed * 8.0) as u32).hash(&mut h);
+        } else if let Some((Antic::Nap, t)) = self.antic() {
+            ((t * 6.0) as u32).hash(&mut h);
+        }
+        h.finish()
+    }
+    fn sprites_ready(&self) -> bool {
+        sprite_ready(Mood::Peek).is_some()
+    }
+    fn frame_mood(&self) -> Mood {
+        match self.activity() {
+            Activity::Translating => return Mood::Thinking,
+            Activity::Done => return Mood::Success,
+            _ => (),
+        }
+        match self.antic() {
+            Some((Antic::Wave, _)) => Mood::Success,
+            Some((Antic::Think, _)) => Mood::Thinking,
+            Some((Antic::Hum | Antic::Stretch | Antic::Nap, _)) => Mood::Blink,
+            _ if self.animations
+                && (self.poked.elapsed().as_secs_f32() % BLINK_PERIOD) > BLINK_PERIOD - 0.14 =>
+            {
+                Mood::Blink
+            }
+            _ => Mood::Peek,
+        }
+    }
+    /// One short line on the plate. Never contains typed text.
+    pub fn status(&self) -> String {
+        match self.hovered {
+            Some(PetHit::Badge) => return "切换中/英".into(),
+            Some(PetHit::Collapse) => return "收起".into(),
+            Some(PetHit::Sprite) => return "拍拍陶陶".into(),
+            Some(PetHit::Plate) => return "拖动移动".into(),
+            _ => (),
+        }
+        match self.activity() {
+            Activity::Typing => "草稿中".into(),
+            Activity::Translating => {
+                let seconds = self.since.elapsed().as_secs();
+                if seconds >= 1 {
+                    format!("翻译中 {seconds}s")
+                } else {
+                    "翻译中".into()
+                }
+            }
+            Activity::Done => "已上屏".into(),
+            Activity::Failed => "翻译失败".into(),
+            Activity::Idle => match self.antic() {
+                Some((antic, _)) => antic.line().into(),
+                None if self.mode == InputMode::English => "英文输入".into(),
+                None => "中文输入".into(),
+            },
+        }
+    }
+
+    // ----------------------------------------------------------- layout
+    /// Window size in pixels.
+    pub fn size(&self) -> (i32, i32) {
+        if self.collapsed {
+            let side = self.p(AVATAR + 2.0 * MARGIN).ceil() as i32;
+            return (side, side);
+        }
+        let width = self.p(PLATE_W + 2.0 * MARGIN).ceil() as i32;
+        let height = self.plate()[3] + self.p(MARGIN);
+        (width, height.ceil() as i32)
+    }
+    fn sprite_w(&self) -> u32 {
+        self.p(SPRITE_W).round().max(1.0) as u32
+    }
+    fn plate(&self) -> [f32; 4] {
+        let top = self.p(MARGIN + BUBBLE_H + SPRITE_W * SPRITE_ASPECT * (1.0 - SPRITE_REST));
+        [
+            self.p(MARGIN),
+            top.round(),
+            self.p(MARGIN + PLATE_W),
+            (top + self.p(PLATE_H)).round(),
+        ]
+    }
+    fn badge(&self) -> (f32, f32, f32) {
+        let [l, t, _, b] = self.plate();
+        let radius = self.p(BADGE) * 0.5;
+        (l + self.p(4.0) + radius, (t + b) * 0.5, radius)
+    }
+    /// Floating "–" on the plate's top-left corner (while hovered).
+    fn close(&self) -> (f32, f32, f32) {
+        let [l, t, _, _] = self.plate();
+        let radius = self.p(CLOSE) * 0.5;
+        (l + self.p(2.0), t - self.p(3.0), radius)
+    }
+    /// Sprite box: (left, top, width, height) at rest. She peeks over the
+    /// right end of the plate, clear of the status text.
+    fn sprite_box(&self) -> [f32; 4] {
+        let [_, t, r, _] = self.plate();
+        let width = self.sprite_w() as f32;
+        let height = width * SPRITE_ASPECT;
+        let left = (r - width - self.p(4.0)).round();
+        [left, t + height * SPRITE_REST - height, width, height]
+    }
+    /// Right end of the status text: just left of her hands.
+    fn text_right(&self) -> f32 {
+        let [sl, _, sw, _] = self.sprite_box();
+        sl + sw * 0.12 - self.p(4.0)
+    }
+    fn avatar(&self) -> (f32, f32, f32) {
+        let radius = self.p(AVATAR) * 0.5;
+        let centre = self.p(MARGIN) + radius;
+        (centre, centre, radius)
+    }
+    pub fn hit_test(&self, x: i32, y: i32) -> PetHit {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let inside = |(cx, cy, r): (f32, f32, f32)| (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
+        if self.collapsed {
+            return if inside(self.avatar()) {
+                PetHit::Sprite
+            } else {
+                PetHit::Outside
+            };
+        }
+        if inside(self.badge()) {
+            return PetHit::Badge;
+        }
+        let (cx, cy, r) = self.close();
+        if self.hovered.is_some() && inside((cx, cy, r + self.p(3.0))) {
+            return PetHit::Collapse;
+        }
+        let [l, t, r, b] = self.plate();
+        if x >= l && x < r && y >= t && y < b {
+            return PetHit::Plate;
+        }
+        let [sl, st, sw, sh] = self.sprite_box();
+        // Only the body: the transparent corners of the frame click through.
+        if x >= sl + sw * 0.12 && x < sl + sw * 0.88 && y >= st + sh * 0.05 && y < t {
+            return PetHit::Sprite;
+        }
+        PetHit::Outside
+    }
+    /// Update hover; returns whether a repaint is needed.
+    pub fn set_hover(&mut self, hit: PetHit) -> bool {
+        let hovered = (hit != PetHit::Outside).then_some(hit);
+        let changed = hovered != self.hovered;
+        self.hovered = hovered;
+        changed
+    }
+
+    // ------------------------------------------------------------ paint
+    fn scaled(&mut self, mood: Mood, width: u32) -> Option<usize> {
+        if let Some(index) = self
+            .sprites
+            .iter()
+            .position(|(m, w, _)| *m == mood && *w == width)
+        {
+            return Some(index);
+        }
+        // Never wait for the background decoder on the UI thread.
+        let original = sprite_ready(mood)?;
+        let height = (original.height() as f32 * width as f32 / original.width() as f32)
+            .round()
+            .max(1.0) as u32;
+        self.sprites.push((
+            mood,
+            width,
+            image::imageops::resize(original, width, height, FilterType::Lanczos3),
+        ));
+        Some(self.sprites.len() - 1)
+    }
+
+    pub fn paint(&mut self, raster: &mut dyn TextRaster) -> Canvas {
+        // Bounded cache; cleared only here so indices stay valid while painting.
+        if self.sprites.len() > 24 {
+            self.sprites.clear();
+        }
+        let (width, height) = self.size();
+        let mut canvas = Canvas::new(width, height);
+        if self.collapsed {
+            self.paint_avatar(raster, &mut canvas);
+        } else {
+            self.paint_plate(raster, &mut canvas);
+            self.paint_sprite(&mut canvas);
+            self.paint_bubble(raster, &mut canvas);
+        }
+        canvas
+    }
+
+    fn paint_shadowed(&self, canvas: &mut Canvas, rect: [f32; 4], radius: f32) {
+        let c = self.palette();
+        let [l, t, r, b] = rect;
+        for spread in (1..=8).rev() {
+            let alpha = (9 - spread) as f32 * c.shadow_alpha * 1.6;
+            let e = self.p(spread as f32 * 0.6);
+            canvas.round(
+                [l - e, t + self.p(2.0) - e, r + e, b + self.p(2.0) + e],
+                radius + e,
+                c.shadow,
+                alpha,
+            );
+        }
+        let one = self.p(1.0);
+        canvas.round(
+            [l - one, t - one, r + one, b + one],
+            radius + one,
+            c.edge,
+            1.0,
+        );
+        canvas.round(rect, radius, c.paper, 1.0);
+    }
+
+    fn paint_badge(
+        &self,
+        raster: &mut dyn TextRaster,
+        canvas: &mut Canvas,
+        (cx, cy, radius): (f32, f32, f32),
+        px: f32,
+    ) {
+        let c = self.palette();
+        let english = self.mode == InputMode::English;
+        let hovered = self.hovered == Some(PetHit::Badge);
+        let fill = if english { c.chip_zh } else { c.accent };
+        canvas.round(
+            [cx - radius, cy - radius, cx + radius, cy + radius],
+            radius,
+            if hovered && english { c.pill } else { fill },
+            1.0,
+        );
+        raster.draw(
+            canvas,
+            if english { "英" } else { "中" },
+            [
+                (cx - radius) as i32,
+                (cy - radius) as i32,
+                (cx + radius).ceil() as i32,
+                (cy + radius).ceil() as i32,
+            ],
+            self.p(px).round() as i32,
+            if english { c.ink_soft } else { c.paper },
+            true,
+            true,
+        );
+    }
+
+    fn paint_plate(&self, raster: &mut dyn TextRaster, canvas: &mut Canvas) {
+        let c = self.palette();
+        let plate = self.plate();
+        let [l, t, r, b] = plate;
+        self.paint_shadowed(canvas, plate, (b - t) * 0.5);
+        if self.hovered == Some(PetHit::Plate) {
+            canvas.round(
+                [
+                    l + self.p(2.0),
+                    t + self.p(2.0),
+                    r - self.p(2.0),
+                    b - self.p(2.0),
+                ],
+                (b - t) * 0.5 - self.p(2.0),
+                c.hover,
+                1.0,
+            );
+        }
+        let badge = self.badge();
+        self.paint_badge(raster, canvas, badge, BADGE_PX);
+        let failed = self.activity() == Activity::Failed;
+        let text_left = badge.0 + badge.2 + self.p(7.0);
+        raster.draw(
+            canvas,
+            &self.status(),
+            [
+                text_left as i32,
+                t as i32,
+                self.text_right() as i32,
+                b as i32,
+            ],
+            self.p(TEXT_PX).round() as i32,
+            if failed { c.notice } else { c.ink_soft },
+            false,
+            false,
+        );
+        if self.hovered.is_some() {
+            let hot = self.hovered == Some(PetHit::Collapse);
+            let (cx, cy, radius) = self.close();
+            let one = self.p(1.0);
+            canvas.round(
+                [
+                    cx - radius - one,
+                    cy - radius - one,
+                    cx + radius + one,
+                    cy + radius + one,
+                ],
+                radius + one,
+                c.edge,
+                1.0,
+            );
+            canvas.round(
+                [cx - radius, cy - radius, cx + radius, cy + radius],
+                radius,
+                if hot { c.hover } else { c.paper },
+                1.0,
+            );
+            let half = radius * 0.5;
+            canvas.round(
+                [cx - half, cy - self.p(0.75), cx + half, cy + self.p(0.75)],
+                self.p(0.75),
+                if hot { c.ink } else { c.ink_faint },
+                1.0,
+            );
+        }
+    }
+
+    fn paint_sprite(&mut self, canvas: &mut Canvas) {
+        let mood = self.frame_mood();
+        let width = self.sprite_w();
+        let wave = self.wave_amount().filter(|mix| *mix > 0.0);
+        let wave_index = wave.and_then(|_| self.scaled(Mood::SuccessWave, width));
+        let Some(index) = self.scaled(mood, width) else {
+            return;
+        };
+        let [left, _, _, _] = self.sprite_box();
+        let [_, plate_top, _, _] = self.plate();
+        let image = &self.sprites[index].2;
+        let bottom = plate_top + image.height() as f32 * SPRITE_REST - self.hop() * self.p(4.0);
+        let left = (left + self.p(self.sway())).round() as i32;
+        let other = wave_index.map(|i| (&self.sprites[i].2, wave.unwrap_or(0.0)));
+        blit(
+            canvas,
+            image,
+            other,
+            left,
+            bottom.round() as i32,
+            self.stretch(),
+            self.mirrored(),
+        );
+    }
+
+    /// Bubbles over her head: "…" while translating, "?" while thinking,
+    /// notes while humming, drifting "z" while napping.
+    fn paint_bubble(&self, raster: &mut dyn TextRaster, canvas: &mut Canvas) {
+        let c = self.palette();
+        let [sl, st, sw, _] = self.sprite_box();
+        let anchor_x = sl + sw * 0.14;
+        let anchor_y = (st + self.p(10.0)).max(self.p(MARGIN + 6.0));
+        let antic = self.antic();
+        let translating = self.activity() == Activity::Translating;
+        if translating || matches!(antic, Some((Antic::Think, _))) {
+            let (w, h) = (self.p(30.0), self.p(15.0));
+            let rect = [
+                anchor_x - w * 0.85,
+                anchor_y - h,
+                anchor_x + w * 0.15,
+                anchor_y,
+            ];
+            canvas.round(rect, h * 0.5, c.edge, 1.0);
+            let one = self.p(1.0);
+            canvas.round(
+                [rect[0] + one, rect[1] + one, rect[2] - one, rect[3] - one],
+                h * 0.5 - one,
+                c.paper,
+                1.0,
+            );
+            if !translating {
+                raster.draw(
+                    canvas,
+                    "?",
+                    [
+                        rect[0] as i32,
+                        rect[1] as i32,
+                        rect[2] as i32,
+                        rect[3] as i32,
+                    ],
+                    self.p(11.0).round() as i32,
+                    c.accent,
+                    true,
+                    true,
+                );
+                return;
+            }
+            let phase = if self.animations {
+                (self.since.elapsed().as_secs_f32() * 2.5) % 3.0
+            } else {
+                3.0
+            };
+            for dot in 0..3 {
+                let x = rect[0] + w * (0.28 + 0.22 * dot as f32);
+                let y = (rect[1] + rect[3]) * 0.5;
+                let r = self.p(1.8);
+                let lit = phase >= 3.0 || (phase as i32) == dot;
+                canvas.round(
+                    [x - r, y - r, x + r, y + r],
+                    r,
+                    c.accent,
+                    if lit { 1.0 } else { 0.35 },
+                );
+            }
+        } else if let Some((Antic::Hum, t)) = antic {
+            for i in 0..2 {
+                let phase = ((t * 0.6 + i as f32 * 0.5) % 1.0).abs();
+                let x = anchor_x - self.p(10.0 + 10.0 * i as f32) - self.p(4.0) * phase;
+                let y = anchor_y + self.p(8.0) - self.p(16.0) * phase;
+                let alpha = (1.0 - phase) * (phase * 6.0).min(1.0);
+                self.note(canvas, x, y, self.p(9.0 + 2.0 * i as f32), c.accent, alpha);
+            }
+        } else if let Some((Antic::Nap, t)) = antic {
+            let t = if self.animations { t } else { 0.0 };
+            for (i, size) in [(0, 9.0f32), (1, 12.0f32)] {
+                let phase = ((t * 0.5 + i as f32 * 0.5) % 1.0).abs();
+                let x = anchor_x - self.p(12.0 + 9.0 * i as f32) - self.p(3.0) * phase;
+                let y = anchor_y + self.p(6.0) - self.p(14.0) * phase;
+                let alpha = (1.0 - phase) * 0.9;
+                let s = self.p(size);
+                let mut layer = Canvas::new(canvas.width, canvas.height);
+                raster.draw(
+                    &mut layer,
+                    "z",
+                    [
+                        x as i32,
+                        (y - s) as i32,
+                        (x + s * 1.2) as i32,
+                        (y + s * 0.4) as i32,
+                    ],
+                    s.round() as i32,
+                    c.ink_faint,
+                    true,
+                    false,
+                );
+                for (dst, src) in canvas
+                    .pixels
+                    .chunks_exact_mut(4)
+                    .zip(layer.pixels.chunks_exact(4))
+                {
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let a = src[3] as f32 / 255.0 * alpha;
+                    let inv = 1.0 - a;
+                    for k in 0..3 {
+                        dst[k] = (src[k] as f32 * alpha + dst[k] as f32 * inv)
+                            .round()
+                            .min(255.0) as u8;
+                    }
+                    dst[3] = (a * 255.0 + dst[3] as f32 * inv).round().min(255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// An eighth note drawn with shapes (no font needed).
+    fn note(&self, canvas: &mut Canvas, x: f32, y: f32, size: f32, color: [u8; 3], alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
+        let r = size * 0.26;
+        canvas.round([x - r * 1.25, y - r, x + r * 1.25, y + r], r, color, alpha);
+        let stem = size * 0.11;
+        let stem_x = x + r * 1.05;
+        canvas.round(
+            [stem_x - stem, y - size, stem_x, y],
+            stem * 0.5,
+            color,
+            alpha,
+        );
+        canvas.round(
+            [
+                stem_x - stem,
+                y - size,
+                stem_x + size * 0.38,
+                y - size + size * 0.2,
+            ],
+            stem * 0.5,
+            color,
+            alpha,
+        );
+    }
+
+    /// Collapsed: a round avatar of her face with the 中/英 badge.
+    fn paint_avatar(&mut self, raster: &mut dyn TextRaster, canvas: &mut Canvas) {
+        let (cx, cy, radius) = self.avatar();
+        self.paint_shadowed(
+            canvas,
+            [cx - radius, cy - radius, cx + radius, cy + radius],
+            radius,
+        );
+        let width = (radius * 2.0 * 1.7).round().max(1.0) as u32;
+        let mood = match self.frame_mood() {
+            Mood::SuccessWave => Mood::Success,
+            mood => mood,
+        };
+        if let Some(index) = self.scaled(mood, width) {
+            let lift = self.hop() * self.p(2.0);
+            let image = &self.sprites[index].2;
+            // Face centre of the frames, as a share of the frame size.
+            let left = cx - image.width() as f32 * 0.47;
+            let top = cy - image.height() as f32 * 0.44 - lift;
+            let inner = radius - self.p(1.5);
+            for (x, y, p) in image.enumerate_pixels() {
+                if p[3] == 0 {
+                    continue;
+                }
+                let (px, py) = (left + x as f32, top + y as f32);
+                let d = ((px + 0.5 - cx).powi(2) + (py + 0.5 - cy).powi(2)).sqrt();
+                let edge = (inner - d + 0.5).clamp(0.0, 1.0);
+                if edge > 0.0 {
+                    canvas.over(
+                        px.round() as i32,
+                        py.round() as i32,
+                        [p[0], p[1], p[2]],
+                        p[3] as f32 / 255.0 * edge,
+                    );
+                }
+            }
+        }
+        let small = self.p(9.0);
+        let badge = (cx + radius * 0.68, cy + radius * 0.68, small);
+        let c = self.palette();
+        canvas.round(
+            [
+                badge.0 - small - self.p(1.5),
+                badge.1 - small - self.p(1.5),
+                badge.0 + small + self.p(1.5),
+                badge.1 + small + self.p(1.5),
+            ],
+            small + self.p(1.5),
+            c.paper,
+            1.0,
+        );
+        self.paint_badge(raster, canvas, badge, 10.0);
+    }
+}
+
+/// Draw a frame standing on `bottom`, optionally cross-faded into `other`
+/// (waving), stretched vertically by `scale_y` and mirrored.
+fn blit(
+    canvas: &mut Canvas,
+    image: &RgbaImage,
+    other: Option<(&RgbaImage, f32)>,
+    left: i32,
+    bottom: i32,
+    scale_y: f32,
+    mirror: bool,
+) {
+    let (width, height) = (image.width(), image.height());
+    let dest_h = (height as f32 * scale_y).round().max(1.0) as i32;
+    for dy in 0..dest_h {
+        let sy = (((dy as f32 + 0.5) / scale_y) as u32).min(height - 1);
+        let y = bottom - dest_h + dy;
+        for x in 0..width {
+            let sx = if mirror { width - 1 - x } else { x };
+            let a = image.get_pixel(sx, sy);
+            let (colour, alpha) = match other {
+                Some((other, mix)) if sx < other.width() && sy < other.height() => {
+                    let b = other.get_pixel(sx, sy);
+                    let t = mix.clamp(0.0, 1.0);
+                    let aa = a[3] as f32 / 255.0 * (1.0 - t);
+                    let ba = b[3] as f32 / 255.0 * t;
+                    let alpha = aa + ba;
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    (
+                        [0, 1, 2]
+                            .map(|i| ((a[i] as f32 * aa + b[i] as f32 * ba) / alpha).round() as u8),
+                        alpha,
+                    )
+                }
+                _ => {
+                    if a[3] == 0 {
+                        continue;
+                    }
+                    ([a[0], a[1], a[2]], a[3] as f32 / 255.0)
+                }
+            };
+            canvas.over(left + x as i32, y, colour, alpha);
+        }
+    }
+}
+
+/// Fixed scenarios for off-Windows previews of the desktop mascot.
+#[allow(dead_code)]
+pub fn preview_pet(scenario: &str, scale: f32) -> Pet {
+    let mut pet = Pet::new(true, 7);
+    pet.scale = scale.clamp(0.75, 4.0);
+    let past = |seconds: f32| Instant::now() - Duration::from_secs_f32(seconds);
+    pet.poked = past(10.0);
+    pet.next_antic = Instant::now() + Duration::from_secs(60);
+    let antic = |pet: &mut Pet, antic: Antic, t: f32| pet.antic = Some((antic, past(t)));
+    match scenario {
+        "idle-en" => pet.mode = InputMode::English,
+        "typing" => pet.set_activity(Activity::Typing),
+        "translating" => {
+            pet.activity = Activity::Translating;
+            pet.since = past(3.0);
+        }
+        "done" => {
+            pet.activity = Activity::Done;
+            pet.since = past(0.4);
+        }
+        "failed" => pet.set_activity(Activity::Failed),
+        "hover-badge" => pet.hovered = Some(PetHit::Badge),
+        "hover-plate" => pet.hovered = Some(PetHit::Plate),
+        "collapsed" => pet.collapsed = true,
+        "collapsed-en" => {
+            pet.collapsed = true;
+            pet.mode = InputMode::English;
+        }
+        "dark" => pet.dark = true,
+        "dark-en" => {
+            pet.dark = true;
+            pet.mode = InputMode::English;
+            pet.hovered = Some(PetHit::Badge);
+        }
+        "wave" => antic(&mut pet, Antic::Wave, 0.4),
+        "hop" => antic(&mut pet, Antic::Hop, 0.22),
+        "sway" => antic(&mut pet, Antic::Sway, 0.3),
+        "look" => antic(&mut pet, Antic::Look, 1.0),
+        "think" => antic(&mut pet, Antic::Think, 1.0),
+        "hum" => antic(&mut pet, Antic::Hum, 0.9),
+        "stretch" => antic(&mut pet, Antic::Stretch, 0.35),
+        "nap" => antic(&mut pet, Antic::Nap, 1.2),
+        _ => (),
+    }
+    pet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plate_badge_and_body_are_clickable_and_the_rest_clicks_through() {
+        let mut pet = Pet::new(false, 1);
+        let (w, h) = pet.size();
+        assert!(w > 0 && h > 0);
+        let (bx, by, _) = pet.badge();
+        assert_eq!(pet.hit_test(bx as i32, by as i32), PetHit::Badge);
+        let [l, t, r, b] = pet.plate();
+        assert_eq!(
+            pet.hit_test(((l + r) * 0.6) as i32, ((t + b) * 0.5) as i32),
+            PetHit::Plate
+        );
+        let [sl, st, sw, sh] = pet.sprite_box();
+        assert_eq!(
+            pet.hit_test((sl + sw * 0.5) as i32, (st + sh * 0.5) as i32),
+            PetHit::Sprite
+        );
+        assert_eq!(pet.hit_test(1, 1), PetHit::Outside);
+        // The collapse button only exists while the pointer is on the mascot.
+        let (cx, cy, _) = pet.close();
+        assert_eq!(pet.hit_test(cx as i32, cy as i32), PetHit::Outside);
+        pet.set_hover(PetHit::Plate);
+        assert_eq!(pet.hit_test(cx as i32, cy as i32), PetHit::Collapse);
+        pet.collapsed = true;
+        let (side, _) = pet.size();
+        assert_eq!(pet.hit_test(side / 2, side / 2), PetHit::Sprite);
+        assert_eq!(pet.hit_test(0, 0), PetHit::Outside);
+    }
+    #[test]
+    fn status_never_shows_typed_text_and_transients_expire() {
+        let mut pet = Pet::new(false, 1);
+        assert_eq!(pet.status(), "中文输入");
+        pet.set_mode(true);
+        assert_eq!(pet.status(), "英文输入");
+        pet.set_activity(Activity::Typing);
+        assert_eq!(pet.status(), "草稿中");
+        pet.set_activity(Activity::Done);
+        pet.since = Instant::now() - Duration::from_secs_f32(DONE_SECONDS + 0.1);
+        assert_eq!(pet.activity(), Activity::Idle);
+        pet.set_hover(PetHit::Badge);
+        assert_eq!(pet.status(), "切换中/英");
+    }
+    #[test]
+    fn free_time_brings_a_different_action_each_time_and_typing_ends_it() {
+        let mut pet = Pet::new(true, 42);
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            pet.next_antic = Instant::now();
+            pet.antic = None;
+            pet.tick();
+            let (antic, _) = pet.antic.expect("an idle action starts when due");
+            assert_ne!(
+                Some(antic),
+                seen.last().copied(),
+                "never the same twice in a row"
+            );
+            assert_ne!(antic, Antic::Nap, "no nap right after typing");
+            pet.last_antic = Some(antic);
+            seen.push(antic);
+        }
+        seen.sort_by_key(|a| *a as u8);
+        seen.dedup();
+        assert!(seen.len() >= 5, "{seen:?}");
+        // Long idle: naps happen, and she wakes up with a stretch.
+        pet.poked = Instant::now() - Duration::from_secs_f32(NAP_AFTER + 1.0);
+        let napped = (0..60).any(|_| {
+            pet.antic = None;
+            pet.next_antic = Instant::now();
+            pet.tick();
+            pet.dozing()
+        });
+        assert!(napped);
+        pet.antic = Some((Antic::Nap, Instant::now() - Duration::from_secs(60)));
+        pet.tick();
+        assert!(matches!(pet.antic(), Some((Antic::Stretch, _))));
+        // Typing interrupts whatever she is doing.
+        pet.poke();
+        assert!(pet.antic().is_none());
+        // Busy or hovered: no idle actions.
+        pet.set_activity(Activity::Translating);
+        pet.next_antic = Instant::now();
+        pet.tick();
+        assert!(pet.antic().is_none());
+    }
+    #[test]
+    fn without_animations_she_stays_still_and_repaints_only_on_change() {
+        let mut pet = Pet::new(false, 3);
+        pet.next_antic = Instant::now();
+        pet.tick();
+        assert!(pet.antic().is_none());
+        assert_eq!(pet.tick_ms(), 400);
+        assert_eq!(pet.frame_key(), pet.frame_key());
+        let mut moving = Pet::new(true, 3);
+        moving.poke();
+        assert_eq!(moving.tick_ms(), 33);
+    }
+}
