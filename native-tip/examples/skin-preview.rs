@@ -2,6 +2,10 @@
 #[path = "../src/candidate_ui.rs"]
 #[allow(dead_code)]
 mod candidate_ui;
+// candidate_ui.rs reports to desktop Taotao through crate::mascot_protocol.
+#[path = "../src/mascot_protocol.rs"]
+#[allow(dead_code)]
+mod mascot_protocol;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
