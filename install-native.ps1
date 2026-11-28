@@ -47,3 +47,6 @@ else {
     & $registrar --enable
 }
 if ($LASTEXITCODE -ne 0) { throw 'Native input method command failed; inspect the stage error above. Other input methods and defaults were not intentionally changed.' }
+# Desktop Taotao (separate program, per user): start with the input method.
+if ($Uninstall) { & "$PSScriptRoot\mascot-native.ps1" -Remove }
+elseif (-not $Status -and (Test-Path -LiteralPath (Join-Path $package 'clay-mascot.exe') -PathType Leaf)) { & "$PSScriptRoot\mascot-native.ps1" -Version $Version }

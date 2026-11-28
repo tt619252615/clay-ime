@@ -1,13 +1,14 @@
-//! A transparent, non-activating candidate strip, and the desktop mascot that
-//! stays on screen while Clay is the input method of the focused app. Layout
-//! and painting live in skin.rs / pet.rs; this file owns the Win32 windows,
-//! their placement, and the GDI text rasterizer.
-#[path = "pet.rs"]
-mod pet;
+//! A transparent, non-activating candidate strip. No text input or standalone panel.
+//! Layout and painting live in skin.rs; this file owns the Win32 window, its
+//! placement next to the composition, and the status reports to the desktop
+//! mascot (clay-mascot.exe), which draws Taotao on the desktop by itself.
+#[path = "gdi.rs"]
+mod gdi;
 #[path = "skin.rs"]
 mod skin;
-use pet::{Activity, Pet, PetHit};
-use skin::{Canvas, Hit, Mood, Preferences, Skin, TextRaster};
+use crate::mascot_protocol::{self as protocol, Activity, Report};
+use gdi::{dib, Gdi};
+use skin::{Hit, Mood, Preferences, Skin};
 pub use skin::{InputMode, SelectionView};
 use std::{sync::OnceLock, time::Instant};
 use windows_sys::Win32::{
@@ -19,7 +20,7 @@ use windows_sys::Win32::{
 
 /// Posted to the owner (the TIP's message window) when the user clicks the
 /// card. WPARAM is a `UiAction` code, LPARAM the candidate index.
-pub const WM_CLAY_UI: u32 = WM_APP + 0x31;
+pub const WM_CLAY_UI: u32 = protocol::WM_CLAY_UI;
 /// winuser.h; windows-sys files it under UI::Controls, which is not enabled here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +40,7 @@ impl UiAction {
             Self::PrevPage => (2, 0),
             Self::NextPage => (3, 0),
             Self::Accept => (4, 0),
-            Self::ToggleMode => (5, 0),
+            Self::ToggleMode => (protocol::UI_TOGGLE_MODE, 0),
         }
     }
     pub fn decode(wparam: usize, lparam: isize) -> Option<Self> {
@@ -151,12 +152,12 @@ struct Content {
 pub struct CandidateUi {
     hwnd: HWND,
     content: Box<Content>,
-    pet: DesktopPet,
+    pet: MascotLink,
 }
 impl CandidateUi {
     pub fn new() -> Self {
         let prefs = preferences();
-        if prefs.mascot || desktop_pet_enabled() {
+        if prefs.mascot {
             warm_assets();
         }
         let mut skin = Skin::new(prefs);
@@ -176,20 +177,20 @@ impl CandidateUi {
                 tracking_leave: false,
                 theme_checked: None,
             }),
-            pet: DesktopPet::new(),
+            pet: MascotLink::new(),
         }
     }
     pub fn set_input_mode(&mut self, mode: InputMode) {
         self.content.skin.input_mode = mode;
-        self.pet.update(|pet| pet.set_mode(mode));
+        self.pet.set_mode(mode);
     }
     /// Window that receives click actions (`WM_CLAY_UI`).
     pub fn set_owner(&mut self, owner: HWND) {
         self.content.owner = owner;
-        self.pet.data.owner = owner;
+        self.pet.data.owner = owner as usize;
     }
-    /// Clay was activated on this thread: the desktop mascot follows the
-    /// foreground window from now on.
+    /// Clay was activated on this thread: report to the desktop mascot
+    /// whenever this thread's window is in the foreground.
     pub fn pet_activate(&mut self) {
         self.pet.activate();
     }
@@ -220,7 +221,7 @@ impl CandidateUi {
         }
     }
     pub fn flash_input_mode_hint(&mut self, mode: InputMode) {
-        self.pet.update(|pet| pet.set_mode(mode));
+        self.pet.set_mode(mode);
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
         skin.selection = None;
@@ -240,7 +241,7 @@ impl CandidateUi {
     }
     /// Short structural error hint, never an input field or document-text popup.
     pub fn flash_error(&mut self, title: &str, action: &str) {
-        self.pet.update(|pet| pet.set_activity(Activity::Failed));
+        self.pet.set_activity(Activity::Failed, false);
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
         skin.selection = None;
@@ -290,18 +291,16 @@ impl CandidateUi {
             && ["重试", "失败", "未返回", "中断"]
                 .iter()
                 .any(|word| status.contains(word));
-        self.pet.update(|pet| {
-            pet.set_activity(if mood == Mood::Thinking {
+        self.pet.set_activity(
+            if mood == Mood::Thinking {
                 Activity::Translating
             } else if failed {
                 Activity::Failed
             } else {
                 Activity::Typing
-            });
-            if typed {
-                pet.poke();
-            }
-        });
+            },
+            typed,
+        );
         let skin = &mut self.content.skin;
         if skin.candidates != candidates {
             // A new list starts on its highlighted entry instead of sliding to it.
@@ -334,7 +333,7 @@ impl CandidateUi {
         } else {
             Activity::Done
         };
-        self.pet.update(|pet| pet.set_activity(activity));
+        self.pet.set_activity(activity, false);
         let skin = &mut self.content.skin;
         skin.candidates.clear();
         skin.status.clear();
@@ -343,7 +342,7 @@ impl CandidateUi {
     }
     /// Short non-activating completion badge; contains no input text.
     pub fn flash_success(&mut self, title: &str) {
-        self.pet.update(|pet| pet.set_activity(Activity::Done));
+        self.pet.set_activity(Activity::Done, false);
         let skin = &mut self.content.skin;
         skin.selection = None;
         skin.error_hint = false;
@@ -418,12 +417,12 @@ impl CandidateUi {
     }
     pub fn hide(&mut self) {
         // The draft was committed or cancelled: back to idle with a little nod.
-        self.pet.update(|pet| {
-            if matches!(pet.activity(), Activity::Typing | Activity::Translating) {
-                pet.set_activity(Activity::Idle);
-                pet.poke();
-            }
-        });
+        if matches!(
+            self.pet.data.activity,
+            Activity::Typing | Activity::Translating
+        ) {
+            self.pet.set_activity(Activity::Idle, true);
+        }
         self.content.visible = false;
         self.content.pressed = None;
         self.content.skin.hovered = None;
@@ -446,107 +445,63 @@ impl Drop for CandidateUi {
         }
     }
 }
-// ------------------------------------------------------------ desktop mascot
+// --------------------------------------------------- desktop mascot reports
 /// `"desktop_mascot": false` in settings.json turns the desktop mascot off.
-fn desktop_pet_enabled() -> bool {
+fn desktop_mascot_enabled() -> bool {
     settings()
         .and_then(|s| s["desktop_mascot"].as_bool())
         .unwrap_or(true)
 }
-/// Where the mascot was left (bottom-right corner, screen pixels) and whether
-/// it was collapsed. Shared by every app: each one shows its own copy there.
-const PET_KEY: &str = "Software\\ClayIME\\DesktopMascot";
-fn read_pet_value(name: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::*;
-    let (key, name) = (wide(PET_KEY), wide(name));
-    let mut value = 0u32;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    (unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            &mut value as *mut u32 as *mut _,
-            &mut size,
-        )
-    } == 0)
-        .then_some(value)
-}
-fn write_pet_value(name: &str, value: u32) {
-    use windows_sys::Win32::System::Registry::*;
-    let (key, name) = (wide(PET_KEY), wide(name));
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            REG_DWORD,
-            &value as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-    }
-}
-struct PetPress {
-    hit: PetHit,
-    cursor: POINT,
-    /// Window bottom-right when the button went down.
-    origin: POINT,
-    dragging: bool,
-}
-struct PetData {
-    pet: Pet,
-    hwnd: HWND,
+struct LinkData {
     enabled: bool,
-    /// Clay is active on this thread.
     active: bool,
-    visible: bool,
-    /// Bottom-right corner in screen pixels; the window grows up and left.
-    corner: POINT,
-    size: SIZE,
-    owner: HWND,
+    /// The foreground window belongs to this thread.
+    foreground: bool,
+    /// TIP message window (receives the badge's 中/英 toggle).
+    owner: usize,
     hook: usize,
-    pressed: Option<PetPress>,
-    tracking_leave: bool,
-    theme_checked: Option<Instant>,
-    painted: Option<u64>,
+    english: bool,
+    activity: Activity,
 }
-/// Each thread running Clay owns one mascot; only the thread of the
-/// foreground window shows it.
-pub struct DesktopPet {
-    data: Box<PetData>,
+/// Tells clay-mascot.exe what Clay is doing on this thread, while this
+/// thread's window is in the foreground. Fire-and-forget posted messages:
+/// a missing or busy mascot never slows typing.
+pub struct MascotLink {
+    data: Box<LinkData>,
 }
 thread_local! {
-    static PETS: std::cell::RefCell<Vec<(usize, *mut PetData)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LINKS: std::cell::RefCell<Vec<(usize, *mut LinkData)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-impl DesktopPet {
+impl MascotLink {
     fn new() -> Self {
-        let mut pet = Pet::new(preferences().animations);
-        pet.collapsed = read_pet_value("Collapsed").is_some_and(|v| v != 0);
         Self {
-            data: Box::new(PetData {
-                pet,
-                hwnd: std::ptr::null_mut(),
-                enabled: desktop_pet_enabled(),
+            data: Box::new(LinkData {
+                enabled: desktop_mascot_enabled(),
                 active: false,
-                visible: false,
-                corner: POINT { x: 0, y: 0 },
-                size: SIZE { cx: 0, cy: 0 },
-                owner: std::ptr::null_mut(),
+                foreground: false,
+                owner: 0,
                 hook: 0,
-                pressed: None,
-                tracking_leave: false,
-                theme_checked: None,
-                painted: None,
+                english: false,
+                activity: Activity::Idle,
             }),
         }
     }
-    /// Change the mascot's state and repaint it if that shows.
-    fn update(&mut self, change: impl FnOnce(&mut Pet)) {
-        change(&mut self.data.pet);
-        if self.data.visible {
-            unsafe { pet_paint(&mut self.data, false) };
+    fn set_mode(&mut self, mode: InputMode) {
+        // A running translation keeps the badge of the normal mode.
+        let english = match mode {
+            InputMode::Chinese => false,
+            InputMode::English => true,
+            InputMode::Translate => return,
+        };
+        if english != self.data.english {
+            self.data.english = english;
+            unsafe { link_send(&self.data, true, false, false) };
+        }
+    }
+    fn set_activity(&mut self, activity: Activity, poke: bool) {
+        if activity != self.data.activity || poke {
+            self.data.activity = activity;
+            unsafe { link_send(&self.data, poke, false, false) };
         }
     }
     fn activate(&mut self) {
@@ -561,76 +516,81 @@ impl DesktopPet {
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
                 std::ptr::null_mut(),
-                Some(pet_foreground_changed),
+                Some(link_foreground_changed),
                 0,
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
             data.hook = hook as usize;
             if !hook.is_null() {
-                let pointer = &mut *data as *mut PetData;
-                PETS.with(|pets| pets.borrow_mut().push((hook as usize, pointer)));
+                let pointer = &mut *data as *mut LinkData;
+                LINKS.with(|links| links.borrow_mut().push((hook as usize, pointer)));
             }
-            pet_follow_foreground(data);
+            link_follow_foreground(data);
         }
     }
     fn deactivate(&mut self) {
         let data = &mut *self.data;
+        if data.active && data.foreground {
+            unsafe { link_send(data, false, false, true) };
+        }
         data.active = false;
+        data.foreground = false;
         if data.hook != 0 {
             let hook = std::mem::take(&mut data.hook);
-            PETS.with(|pets| pets.borrow_mut().retain(|(h, _)| *h != hook));
+            LINKS.with(|links| links.borrow_mut().retain(|(h, _)| *h != hook));
             unsafe {
                 windows_sys::Win32::UI::Accessibility::UnhookWinEvent(hook as _);
             }
         }
-        unsafe { pet_hide(data) };
     }
 }
-impl Drop for DesktopPet {
+impl Drop for MascotLink {
     fn drop(&mut self) {
         self.deactivate();
-        if !self.data.hwnd.is_null() {
-            unsafe {
-                DestroyWindow(self.data.hwnd);
-            }
-        }
     }
+}
+unsafe fn link_send(data: &LinkData, poke: bool, focus: bool, gone: bool) {
+    if !data.enabled || !data.active || !(data.foreground || gone) {
+        return;
+    }
+    let class = wide(protocol::MASCOT_CLASS);
+    let mascot = FindWindowW(class.as_ptr(), std::ptr::null());
+    if mascot.is_null() {
+        return;
+    }
+    let report = Report {
+        english: data.english,
+        activity: data.activity,
+        poke,
+        focus,
+        gone,
+    };
+    PostMessageW(
+        mascot,
+        protocol::WM_CLAY_MASCOT,
+        report.encode(),
+        data.owner as isize,
+    );
 }
 /// The foreground window belongs to this thread, so this Clay is the input
 /// method the user is typing with.
-unsafe fn pet_foreground_is_ours() -> bool {
+unsafe fn link_foreground_is_ours() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     let foreground = GetForegroundWindow();
     !foreground.is_null()
         && GetWindowThreadProcessId(foreground, std::ptr::null_mut()) == GetCurrentThreadId()
 }
-/// A full-screen game or video is in front: stay out of the way.
-unsafe fn pet_foreground_fullscreen() -> bool {
-    let foreground = GetForegroundWindow();
-    if foreground.is_null() {
-        return false;
+unsafe fn link_follow_foreground(data: &mut LinkData) {
+    let ours = data.active && link_foreground_is_ours();
+    if ours && !data.foreground {
+        data.foreground = true;
+        link_send(data, false, true, false);
+    } else if !ours {
+        data.foreground = false;
     }
-    let mut class = [0u16; 16];
-    let length = GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
-    let class = String::from_utf16_lossy(&class[..length]);
-    if class == "Progman" || class == "WorkerW" {
-        return false; // the desktop itself covers the screen
-    }
-    let mut rect: RECT = std::mem::zeroed();
-    let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
-    let mut info: MONITORINFO = std::mem::zeroed();
-    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if GetWindowRect(foreground, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
-        return false;
-    }
-    let screen = info.rcMonitor;
-    rect.left <= screen.left
-        && rect.top <= screen.top
-        && rect.right >= screen.right
-        && rect.bottom >= screen.bottom
 }
-unsafe extern "system" fn pet_foreground_changed(
+unsafe extern "system" fn link_foreground_changed(
     hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
     _event: u32,
     _hwnd: HWND,
@@ -640,407 +600,18 @@ unsafe extern "system" fn pet_foreground_changed(
     _time: u32,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let data = PETS.with(|pets| {
-            pets.try_borrow().ok().and_then(|pets| {
-                pets.iter()
+        let data = LINKS.with(|links| {
+            links.try_borrow().ok().and_then(|links| {
+                links
+                    .iter()
                     .find(|(h, _)| *h == hook as usize)
                     .map(|(_, data)| *data)
             })
         });
         if let Some(data) = data {
-            pet_follow_foreground(&mut *data);
+            link_follow_foreground(&mut *data);
         }
     }));
-}
-unsafe fn pet_follow_foreground(data: &mut PetData) {
-    let ours = data.active && data.enabled && pet_foreground_is_ours();
-    if ours && !pet_foreground_fullscreen() {
-        pet_show(data);
-        return;
-    }
-    pet_hide(data);
-    if ours && !data.hwnd.is_null() {
-        // Hidden only for full screen: look again when it ends (no
-        // foreground change announces that).
-        SetTimer(data.hwnd, 1, 1000, Some(pet_timer));
-    }
-}
-unsafe fn pet_window(data: &mut PetData) -> HWND {
-    if data.hwnd.is_null() {
-        static CLASS: OnceLock<u16> = OnceLock::new();
-        let class = wide("TaotaoDesktopMascotV1");
-        let mut module = std::ptr::null_mut();
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            pet_proc as *const () as *const u16,
-            &mut module,
-        );
-        CLASS.get_or_init(|| {
-            let mut wc: WNDCLASSW = std::mem::zeroed();
-            wc.lpfnWndProc = Some(pet_proc);
-            wc.hInstance = module;
-            wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-            wc.lpszClassName = class.as_ptr();
-            RegisterClassW(&wc)
-        });
-        data.hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            class.as_ptr(),
-            wide("陶陶输入法 · 桌面陶陶").as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            module,
-            data as *mut PetData as *const _,
-        );
-    }
-    data.hwnd
-}
-/// Size for the monitor the corner is on, and keep the whole mascot inside
-/// that monitor's work area.
-unsafe fn pet_place(data: &mut PetData) {
-    let saved = match (read_pet_value("Right"), read_pet_value("Bottom")) {
-        (Some(x), Some(y)) => Some(POINT {
-            x: x as i32,
-            y: y as i32,
-        }),
-        _ => None,
-    };
-    let probe = saved.unwrap_or(POINT { x: 0, y: 0 });
-    let monitor = MonitorFromPoint(
-        probe,
-        if saved.is_some() {
-            MONITOR_DEFAULTTONEAREST
-        } else {
-            MONITOR_DEFAULTTOPRIMARY
-        },
-    );
-    let mut info: MONITORINFO = std::mem::zeroed();
-    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let work = if GetMonitorInfoW(monitor, &mut info) != 0 {
-        info.rcWork
-    } else {
-        RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        }
-    };
-    let (mut dx, mut dy) = (96, 96);
-    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
-        dx = 96;
-    }
-    data.pet.scale = (dx as f32 / 96.0).clamp(0.75, 4.0);
-    let (width, height) = data.pet.size();
-    data.size = SIZE {
-        cx: width,
-        cy: height,
-    };
-    let gap = (12.0 * data.pet.scale).round() as i32;
-    let corner = saved.unwrap_or(POINT {
-        x: work.right - gap,
-        y: work.bottom - gap,
-    });
-    data.corner = POINT {
-        x: corner
-            .x
-            .clamp(work.left + width, work.right.max(work.left + width)),
-        y: corner
-            .y
-            .clamp(work.top + height, work.bottom.max(work.top + height)),
-    };
-}
-unsafe fn pet_show(data: &mut PetData) {
-    if data.visible {
-        return;
-    }
-    let hwnd = pet_window(data);
-    if hwnd.is_null() {
-        return;
-    }
-    // Another app may have moved or collapsed it since this one last showed it.
-    data.pet.collapsed = read_pet_value("Collapsed").is_some_and(|v| v != 0);
-    pet_place(data);
-    data.visible = true;
-    pet_paint(data, true);
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetTimer(hwnd, 1, data.pet.tick_ms(), Some(pet_timer));
-}
-unsafe fn pet_hide(data: &mut PetData) {
-    data.visible = false;
-    data.pressed = None;
-    data.pet.hovered = None;
-    if !data.hwnd.is_null() {
-        KillTimer(data.hwnd, 1);
-        ShowWindow(data.hwnd, SW_HIDE);
-    }
-}
-/// Repaint when the frame would differ (or `force`), at the current corner.
-unsafe fn pet_paint(data: &mut PetData, force: bool) {
-    if data.hwnd.is_null() {
-        return;
-    }
-    if data
-        .theme_checked
-        .is_none_or(|at| at.elapsed().as_secs() >= 2)
-    {
-        data.theme_checked = Some(Instant::now());
-        data.pet.dark = dark_theme();
-    }
-    let key = data.pet.frame_key();
-    if !force && data.painted == Some(key) {
-        return;
-    }
-    data.painted = Some(key);
-    let (width, height) = data.pet.size();
-    data.size = SIZE {
-        cx: width,
-        cy: height,
-    };
-    let canvas = data.pet.paint(&mut Gdi);
-    let position = POINT {
-        x: data.corner.x - width,
-        y: data.corner.y - height,
-    };
-    let (dc, bitmap, old, bits) = dib(canvas.width, canvas.height);
-    if !bits.is_null() {
-        std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), bits, canvas.pixels.len());
-        let source = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        UpdateLayeredWindow(
-            data.hwnd,
-            std::ptr::null_mut(),
-            &position,
-            &data.size,
-            dc,
-            &source,
-            0,
-            &blend,
-            ULW_ALPHA,
-        );
-        SetWindowPos(
-            data.hwnd,
-            HWND_TOPMOST,
-            position.x,
-            position.y,
-            width,
-            height,
-            SWP_NOACTIVATE,
-        );
-    }
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-}
-unsafe extern "system" fn pet_timer(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
-    let _ = std::panic::catch_unwind(|| {
-        let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PetData;
-        if pointer.is_null() {
-            return;
-        }
-        let data = &mut *pointer;
-        // A missed foreground event (or a video going full screen) is caught here.
-        pet_follow_foreground(data);
-        if !data.visible {
-            return;
-        }
-        pet_paint(data, false);
-        SetTimer(hwnd, 1, data.pet.tick_ms(), Some(pet_timer));
-    });
-}
-fn pet_cursor_point(lp: LPARAM) -> (i32, i32) {
-    (
-        (lp & 0xffff) as i16 as i32,
-        ((lp >> 16) & 0xffff) as i16 as i32,
-    )
-}
-unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-            (*(lp as *const CREATESTRUCTW)).lpCreateParams as isize,
-        );
-        return 1;
-    }
-    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PetData;
-    if pointer.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    let data = &mut *pointer;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
-        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => {
-            let (x, y) = pet_cursor_point(lp);
-            let mut point = POINT { x, y };
-            ScreenToClient(hwnd, &mut point);
-            Some(
-                if !data.visible || data.pet.hit_test(point.x, point.y) == PetHit::Outside {
-                    HTTRANSPARENT as isize
-                } else {
-                    HTCLIENT as isize
-                },
-            )
-        }
-        WM_SETCURSOR => {
-            let busy = data.pressed.as_ref().is_some_and(|p| p.dragging);
-            let cursor = match data.pet.hovered {
-                _ if busy => IDC_SIZEALL,
-                Some(PetHit::Badge | PetHit::Sprite | PetHit::Collapse) => IDC_HAND,
-                _ => IDC_ARROW,
-            };
-            SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
-            Some(1)
-        }
-        WM_MOUSEMOVE => {
-            if !data.tracking_leave {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                data.tracking_leave = TrackMouseEvent(&mut track) != 0;
-            }
-            let mut cursor = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut cursor);
-            let threshold = (4.0 * data.pet.scale) as i32;
-            if let Some(press) = data.pressed.as_mut() {
-                let (dx, dy) = (cursor.x - press.cursor.x, cursor.y - press.cursor.y);
-                if !press.dragging && (dx.abs() > threshold || dy.abs() > threshold) {
-                    press.dragging = true;
-                }
-                if press.dragging {
-                    data.corner = POINT {
-                        x: press.origin.x + dx,
-                        y: press.origin.y + dy,
-                    };
-                    SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        data.corner.x - data.size.cx,
-                        data.corner.y - data.size.cy,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    return Some(0);
-                }
-            }
-            let (x, y) = pet_cursor_point(lp);
-            if data.pet.set_hover(data.pet.hit_test(x, y)) {
-                pet_paint(data, false);
-            }
-            Some(0)
-        }
-        WM_MOUSELEAVE => {
-            data.tracking_leave = false;
-            if data.pressed.is_none() && data.pet.set_hover(PetHit::Outside) {
-                pet_paint(data, false);
-            }
-            Some(0)
-        }
-        WM_LBUTTONDOWN => {
-            let (x, y) = pet_cursor_point(lp);
-            let mut cursor = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut cursor);
-            data.pressed = Some(PetPress {
-                hit: data.pet.hit_test(x, y),
-                cursor,
-                origin: data.corner,
-                dragging: false,
-            });
-            SetCapture(hwnd);
-            Some(0)
-        }
-        WM_LBUTTONUP => {
-            let press = data.pressed.take();
-            ReleaseCapture();
-            let Some(press) = press else {
-                return Some(0);
-            };
-            if press.dragging {
-                pet_drop(data);
-                return Some(0);
-            }
-            let (x, y) = pet_cursor_point(lp);
-            if data.pet.hit_test(x, y) != press.hit {
-                return Some(0);
-            }
-            match press.hit {
-                PetHit::Badge => {
-                    if !data.owner.is_null() {
-                        let (w, l) = UiAction::ToggleMode.encode();
-                        PostMessageW(data.owner, WM_CLAY_UI, w, l);
-                    }
-                    data.pet.poke();
-                }
-                PetHit::Sprite if data.pet.collapsed => pet_collapse(data, false),
-                PetHit::Sprite => data.pet.greet(),
-                PetHit::Collapse => pet_collapse(data, true),
-                _ => (),
-            }
-            pet_paint(data, true);
-            SetTimer(hwnd, 1, data.pet.tick_ms(), Some(pet_timer));
-            Some(0)
-        }
-        WM_CAPTURECHANGED => {
-            // Capture lost mid-drag (Alt+Tab, another app grabbed the mouse).
-            if data.pressed.take().is_some_and(|p| p.dragging) {
-                pet_drop(data);
-            }
-            Some(0)
-        }
-        WM_DPICHANGED | WM_DISPLAYCHANGE => {
-            if data.visible {
-                pet_place(data);
-                pet_paint(data, true);
-            }
-            Some(0)
-        }
-        WM_ERASEBKGND => Some(1),
-        WM_PAINT => {
-            let mut ps = std::mem::zeroed();
-            BeginPaint(hwnd, &mut ps);
-            EndPaint(hwnd, &ps);
-            Some(0)
-        }
-        WM_DESTROY => {
-            KillTimer(hwnd, 1);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            data.hwnd = std::ptr::null_mut();
-            data.visible = false;
-            Some(0)
-        }
-        _ => None,
-    }));
-    match result {
-        Ok(Some(value)) => value,
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-/// Dragged and released: keep it on screen and remember the spot for every app.
-unsafe fn pet_drop(data: &mut PetData) {
-    write_pet_value("Right", data.corner.x as u32);
-    write_pet_value("Bottom", data.corner.y as u32);
-    pet_place(data);
-    pet_paint(data, true);
-}
-unsafe fn pet_collapse(data: &mut PetData, collapsed: bool) {
-    data.pet.collapsed = collapsed;
-    data.pet.hovered = None;
-    write_pet_value("Collapsed", collapsed as u32);
-    pet_place(data);
 }
 unsafe fn layout(hwnd: HWND, data: &mut Content) {
     let (ax, atop, abottom) = data.anchor.unwrap_or_else(|| {
@@ -1238,148 +809,6 @@ unsafe fn mouse(hwnd: HWND, data: &mut Content, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         _ => (),
-    }
-}
-unsafe fn dib(width: i32, height: i32) -> (HDC, HBITMAP, HGDIOBJ, *mut u8) {
-    let dc = CreateCompatibleDC(std::ptr::null_mut());
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    let mut bits = std::ptr::null_mut();
-    let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-    let old = SelectObject(dc, bitmap);
-    (dc, bitmap, old, bits as *mut u8)
-}
-/// Grayscale coverage at 2x avoids jagged small glyphs on a layered window.
-/// ClearType's RGB fringes cannot be safely composited onto transparency.
-const RASTER_SCALE: i32 = 2;
-unsafe fn font(height: i32, bold: bool) -> HFONT {
-    CreateFontW(
-        -height * RASTER_SCALE,
-        0,
-        0,
-        0,
-        if bold { 600 } else { 400 },
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        ANTIALIASED_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        wide("Microsoft YaHei UI").as_ptr(),
-    )
-}
-unsafe fn measure(value: &str, height: i32, bold: bool) -> i32 {
-    if value.is_empty() {
-        return 0;
-    }
-    let dc = CreateCompatibleDC(std::ptr::null_mut());
-    let font = font(height, bold);
-    let old_font = SelectObject(dc, font);
-    let utf16: Vec<u16> = value.encode_utf16().collect();
-    let mut size = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(dc, utf16.as_ptr(), utf16.len() as i32, &mut size);
-    SelectObject(dc, old_font);
-    DeleteObject(font);
-    DeleteDC(dc);
-    (size.cx + RASTER_SCALE - 1) / RASTER_SCALE
-}
-#[allow(clippy::too_many_arguments)]
-unsafe fn text(
-    canvas: &mut Canvas,
-    value: &str,
-    rect: [i32; 4],
-    height: i32,
-    color: [u8; 3],
-    bold: bool,
-    align: u32,
-) {
-    let [l, t, r, b] = rect;
-    let w = (r - l).max(1);
-    let h = (b - t).max(1);
-    let rw = w * RASTER_SCALE;
-    let rh = h * RASTER_SCALE;
-    let (dc, bitmap, old, bits) = dib(rw, rh);
-    if bits.is_null() {
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        return;
-    }
-    std::ptr::write_bytes(bits, 0, (rw * rh * 4) as usize);
-    let font = font(height, bold);
-    let old_font = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, 0x00ffffff);
-    let mut bounds = RECT {
-        left: 0,
-        top: 0,
-        right: rw,
-        bottom: rh,
-    };
-    let mut utf16 = wide(value);
-    DrawTextW(
-        dc,
-        utf16.as_mut_ptr(),
-        (utf16.len() - 1) as i32,
-        &mut bounds,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align,
-    );
-    GdiFlush();
-    let mask = std::slice::from_raw_parts(bits, (rw * rh * 4) as usize);
-    let samples = (RASTER_SCALE * RASTER_SCALE) as f32 * 255.0;
-    for y in 0..h {
-        for x in 0..w {
-            let mut coverage = 0u32;
-            for dy in 0..RASTER_SCALE {
-                for dx in 0..RASTER_SCALE {
-                    let i = (((y * RASTER_SCALE + dy) * rw + x * RASTER_SCALE + dx) * 4) as usize;
-                    coverage += mask[i].max(mask[i + 1]).max(mask[i + 2]) as u32;
-                }
-            }
-            if coverage > 0 {
-                canvas.over(l + x, t + y, color, coverage as f32 / samples);
-            }
-        }
-    }
-    SelectObject(dc, old_font);
-    DeleteObject(font);
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-}
-struct Gdi;
-impl TextRaster for Gdi {
-    fn measure(&mut self, value: &str, px: i32, bold: bool) -> i32 {
-        unsafe { measure(value, px, bold) }
-    }
-    fn draw(
-        &mut self,
-        canvas: &mut Canvas,
-        value: &str,
-        rect: [i32; 4],
-        px: i32,
-        color: [u8; 3],
-        bold: bool,
-        center: bool,
-    ) {
-        unsafe {
-            text(
-                canvas,
-                value,
-                rect,
-                px,
-                color,
-                bold,
-                if center { DT_CENTER } else { DT_LEFT },
-            )
-        }
     }
 }
 unsafe fn render(hwnd: HWND, data: &mut Content) {

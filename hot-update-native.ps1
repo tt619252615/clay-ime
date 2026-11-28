@@ -39,3 +39,7 @@ if ([IO.Path]::GetFileName($registered) -ine 'clay_tip_loader.dll') {
 if ($LASTEXITCODE -ne 0) { throw 'Hot switch failed; running apps keep their current build.' }
 Write-Host "Running apps switch to $NewVersion within about a second once nothing is being typed there."
 Write-Host 'Check: %LOCALAPPDATA%\ClayIME\diagnostics.log shows loader_hot_update_applied per app.'
+# Desktop Taotao is a separate program: replace the running one with this build.
+if (Test-Path -LiteralPath (Join-Path $new 'clay-mascot.exe') -PathType Leaf) {
+    & "$PSScriptRoot\mascot-native.ps1" -Version $NewVersion
+}
