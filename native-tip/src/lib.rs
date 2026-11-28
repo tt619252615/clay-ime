@@ -5,6 +5,8 @@ mod diagnostics;
 mod display_attributes;
 mod input_mode;
 mod keymap;
+#[allow(dead_code)] // shared with clay-mascot.exe, which decodes
+mod mascot_protocol;
 mod rime_bridge;
 mod selection;
 mod translation;

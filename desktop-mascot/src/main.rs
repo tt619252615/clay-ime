@@ -1,0 +1,747 @@
+//! clay-mascot.exe: desktop Taotao, one per user session.
+//!
+//! Always on the desktop (started at sign-in and by the install scripts), not
+//! tied to any app. The input method in the foreground app reports its mode
+//! and what it is doing (mascot_protocol.rs); clicking the 中/英 badge asks
+//! that input method to switch. When nothing is being typed she does little
+//! things on her own (pet.rs). Hidden only while a full-screen app is in
+//! front. Right-click: collapse, quiet mode, exit.
+#![windows_subsystem = "windows"]
+
+#[path = "../../native-tip/src/gdi.rs"]
+mod gdi;
+mod pet;
+#[path = "../../native-tip/src/mascot_protocol.rs"]
+#[allow(dead_code)] // shared with the input method, which encodes
+mod protocol;
+#[path = "../../native-tip/src/skin.rs"]
+#[allow(dead_code)]
+mod skin;
+
+use gdi::{dib, Gdi};
+use pet::{Pet, PetHit};
+use protocol::Report;
+use std::{cell::Cell, sync::OnceLock, time::Instant};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{
+        Registry::*,
+        Threading::{CreateMutexW, WaitForSingleObject},
+    },
+    UI::{
+        Accessibility::{SetWinEventHook, HWINEVENTHOOK},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+const MUTEX: &str = "Local\\ClayIME.DesktopMascot";
+const STATE_KEY: &str = "Software\\ClayIME\\DesktopMascot";
+const MENU_COLLAPSE: usize = 1;
+const MENU_QUIET: usize = 2;
+const MENU_EXIT: usize = 3;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(Some(0)).collect()
+}
+
+/// %LOCALAPPDATA%\ClayIME\settings.json, shared with the input method.
+fn settings() -> Option<&'static serde_json::Value> {
+    static SETTINGS: OnceLock<Option<serde_json::Value>> = OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .map(|p| p.join("ClayIME/settings.json"))
+                .and_then(|p| std::fs::read(p).ok())
+                .filter(|b| b.len() < 65536)
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        })
+        .as_ref()
+}
+/// `"theme": "light" | "dark" | "auto"` (default: follow Windows app mode).
+fn dark_theme() -> bool {
+    match settings().and_then(|s| s["theme"].as_str()) {
+        Some("light") => false,
+        Some("dark") => true,
+        _ => {
+            let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let name = wide("AppsUseLightTheme");
+            let mut value: u32 = 1;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    std::ptr::null_mut(),
+                    &mut value as *mut u32 as *mut _,
+                    &mut size,
+                ) == 0
+                    && value == 0
+            }
+        }
+    }
+}
+fn system_animations() -> bool {
+    let mut enabled: i32 = 1;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            &mut enabled as *mut i32 as *mut _,
+            0,
+        );
+    }
+    enabled != 0
+        && settings()
+            .and_then(|s| s["animations"].as_bool())
+            .unwrap_or(true)
+}
+
+/// Where she was left (bottom-right corner, screen pixels), collapsed or not,
+/// quiet mode.
+fn read_value(name: &str) -> Option<u32> {
+    let (key, name) = (wide(STATE_KEY), wide(name));
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    (unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut value as *mut u32 as *mut _,
+            &mut size,
+        )
+    } == 0)
+        .then_some(value)
+}
+fn write_value(name: &str, value: u32) {
+    let (key, name) = (wide(STATE_KEY), wide(name));
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_DWORD,
+            &value as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+struct Press {
+    hit: PetHit,
+    cursor: POINT,
+    /// Window bottom-right when the button went down.
+    origin: POINT,
+    dragging: bool,
+}
+struct App {
+    pet: Pet,
+    hwnd: HWND,
+    visible: bool,
+    /// Bottom-right corner in screen pixels; the window grows up and left.
+    corner: POINT,
+    size: SIZE,
+    pressed: Option<Press>,
+    tracking_leave: bool,
+    theme_checked: Option<Instant>,
+    painted: Option<u64>,
+    /// Message window of the input method in the app that reported focus
+    /// last: where the badge's 中/英 toggle goes.
+    tip: HWND,
+}
+thread_local! {
+    static APP: Cell<*mut App> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+fn main() {
+    if !settings()
+        .and_then(|s| s["desktop_mascot"].as_bool())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let replace = std::env::args().any(|arg| arg == "--replace");
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mutex = CreateMutexW(std::ptr::null(), 1, wide(MUTEX).as_ptr());
+        if mutex.is_null() {
+            return;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !replace {
+                return; // she is already on the desktop
+            }
+            // A newer build takes over: ask the running one to leave.
+            let class = wide(protocol::MASCOT_CLASS);
+            let old = FindWindowW(class.as_ptr(), std::ptr::null());
+            if !old.is_null() {
+                PostMessageW(old, WM_CLOSE, 0, 0);
+            }
+            let waited = WaitForSingleObject(mutex, 5000);
+            if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+                return;
+            }
+        }
+        skin::warm_sprites_in_background();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+            ^ ((std::process::id() as u64) << 32);
+        let mut pet = Pet::new(system_animations() && read_value("Quiet") != Some(1), seed);
+        pet.collapsed = read_value("Collapsed").is_some_and(|v| v != 0);
+        let app = Box::into_raw(Box::new(App {
+            pet,
+            hwnd: std::ptr::null_mut(),
+            visible: false,
+            corner: POINT { x: 0, y: 0 },
+            size: SIZE { cx: 0, cy: 0 },
+            pressed: None,
+            tracking_leave: false,
+            theme_checked: None,
+            painted: None,
+            tip: std::ptr::null_mut(),
+        }));
+        APP.with(|cell| cell.set(app));
+        if create_window(&mut *app).is_null() {
+            return;
+        }
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        follow_foreground(&mut *app);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+unsafe fn create_window(app: &mut App) -> HWND {
+    let class = wide(protocol::MASCOT_CLASS);
+    let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(window_proc);
+    wc.hInstance = module;
+    wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+    wc.lpszClassName = class.as_ptr();
+    if RegisterClassW(&wc) == 0 {
+        return std::ptr::null_mut();
+    }
+    app.hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        class.as_ptr(),
+        wide("桌面陶陶").as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        app as *mut App as *const _,
+    );
+    if !app.hwnd.is_null() {
+        // Input methods inside sandboxed (low integrity) apps report too.
+        ChangeWindowMessageFilterEx(
+            app.hwnd,
+            protocol::WM_CLAY_MASCOT,
+            MSGFLT_ALLOW,
+            std::ptr::null_mut(),
+        );
+    }
+    app.hwnd
+}
+
+/// A full-screen game or video is in front: stay out of the way.
+unsafe fn foreground_fullscreen() -> bool {
+    let foreground = GetForegroundWindow();
+    let app = APP.with(|a| a.get());
+    if foreground.is_null() || (!app.is_null() && foreground == (*app).hwnd) {
+        return false;
+    }
+    let mut class = [0u16; 16];
+    let length = GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..length]);
+    if class == "Progman" || class == "WorkerW" {
+        return false; // the desktop itself covers the screen
+    }
+    let mut rect: RECT = std::mem::zeroed();
+    let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetWindowRect(foreground, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
+        return false;
+    }
+    let screen = info.rcMonitor;
+    rect.left <= screen.left
+        && rect.top <= screen.top
+        && rect.right >= screen.right
+        && rect.bottom >= screen.bottom
+}
+unsafe extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let app = APP.with(|a| a.get());
+    if !app.is_null() {
+        follow_foreground(&mut *app);
+    }
+}
+unsafe fn follow_foreground(app: &mut App) {
+    if foreground_fullscreen() {
+        hide(app);
+        if !app.hwnd.is_null() {
+            // No event announces the end of full screen: look again.
+            SetTimer(app.hwnd, 1, 1000, None);
+        }
+    } else {
+        show(app);
+    }
+}
+/// The input method that reported last belongs to the foreground app.
+unsafe fn tip_in_foreground(app: &App) -> bool {
+    let foreground = GetForegroundWindow();
+    !app.tip.is_null()
+        && !foreground.is_null()
+        && IsWindow(app.tip) != 0
+        && GetWindowThreadProcessId(app.tip, std::ptr::null_mut())
+            == GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+}
+
+/// Size for the monitor the corner is on, and keep her inside that monitor's
+/// work area.
+unsafe fn place(app: &mut App) {
+    let saved = match (read_value("Right"), read_value("Bottom")) {
+        (Some(x), Some(y)) => Some(POINT {
+            x: x as i32,
+            y: y as i32,
+        }),
+        _ => None,
+    };
+    let monitor = match saved {
+        Some(point) => MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
+        None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+    };
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let work = if GetMonitorInfoW(monitor, &mut info) != 0 {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }
+    };
+    let (mut dx, mut dy) = (96, 96);
+    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
+        dx = 96;
+    }
+    app.pet.scale = (dx as f32 / 96.0).clamp(0.75, 4.0);
+    let (width, height) = app.pet.size();
+    app.size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let gap = (12.0 * app.pet.scale).round() as i32;
+    let corner = saved.unwrap_or(POINT {
+        x: work.right - gap,
+        y: work.bottom - gap,
+    });
+    app.corner = POINT {
+        x: corner
+            .x
+            .clamp(work.left + width, work.right.max(work.left + width)),
+        y: corner
+            .y
+            .clamp(work.top + height, work.bottom.max(work.top + height)),
+    };
+}
+unsafe fn show(app: &mut App) {
+    if app.visible || app.hwnd.is_null() {
+        return;
+    }
+    place(app);
+    app.visible = true;
+    paint(app, true);
+    ShowWindow(app.hwnd, SW_SHOWNOACTIVATE);
+    SetTimer(app.hwnd, 1, app.pet.tick_ms(), None);
+}
+unsafe fn hide(app: &mut App) {
+    app.visible = false;
+    app.pressed = None;
+    app.pet.hovered = None;
+    if !app.hwnd.is_null() {
+        KillTimer(app.hwnd, 1);
+        ShowWindow(app.hwnd, SW_HIDE);
+    }
+}
+/// Repaint when the frame would differ (or `force`), at the current corner.
+unsafe fn paint(app: &mut App, force: bool) {
+    if app.hwnd.is_null() {
+        return;
+    }
+    if app
+        .theme_checked
+        .is_none_or(|at| at.elapsed().as_secs() >= 2)
+    {
+        app.theme_checked = Some(Instant::now());
+        app.pet.dark = dark_theme();
+    }
+    let key = app.pet.frame_key();
+    if !force && app.painted == Some(key) {
+        return;
+    }
+    app.painted = Some(key);
+    let (width, height) = app.pet.size();
+    app.size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let canvas = app.pet.paint(&mut Gdi);
+    let position = POINT {
+        x: app.corner.x - width,
+        y: app.corner.y - height,
+    };
+    let (dc, bitmap, old, bits) = dib(canvas.width, canvas.height);
+    if !bits.is_null() {
+        std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), bits, canvas.pixels.len());
+        let source = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            app.hwnd,
+            std::ptr::null_mut(),
+            &position,
+            &app.size,
+            dc,
+            &source,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        SetWindowPos(
+            app.hwnd,
+            HWND_TOPMOST,
+            position.x,
+            position.y,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
+    }
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+/// Dragged and released: keep her on screen and remember the spot.
+unsafe fn dropped(app: &mut App) {
+    write_value("Right", app.corner.x as u32);
+    write_value("Bottom", app.corner.y as u32);
+    place(app);
+    paint(app, true);
+}
+unsafe fn collapse(app: &mut App, collapsed: bool) {
+    app.pet.collapsed = collapsed;
+    app.pet.hovered = None;
+    write_value("Collapsed", collapsed as u32);
+    place(app);
+}
+/// Right-click menu. The menu needs the foreground; the app behind gets it
+/// back when the menu closes.
+unsafe fn menu(app: &mut App) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let collapse_text = wide(if app.pet.collapsed {
+        "展开"
+    } else {
+        "收起成小头像"
+    });
+    let quiet_text = wide("安静模式（不做小动作）");
+    let exit_text = wide("退出桌面陶陶（下次登录再出现）");
+    AppendMenuW(menu, MF_STRING, MENU_COLLAPSE, collapse_text.as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING | if app.pet.animations { 0 } else { MF_CHECKED },
+        MENU_QUIET,
+        quiet_text.as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
+    let mut cursor = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut cursor);
+    let previous = GetForegroundWindow();
+    SetForegroundWindow(app.hwnd);
+    let command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        cursor.x,
+        cursor.y,
+        0,
+        app.hwnd,
+        std::ptr::null(),
+    ) as usize;
+    PostMessageW(app.hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if !previous.is_null() {
+        SetForegroundWindow(previous);
+    }
+    match command {
+        MENU_COLLAPSE => {
+            collapse(app, !app.pet.collapsed);
+            paint(app, true);
+        }
+        MENU_QUIET => {
+            app.pet.animations = !app.pet.animations;
+            write_value("Quiet", (!app.pet.animations) as u32);
+            paint(app, true);
+        }
+        MENU_EXIT => {
+            DestroyWindow(app.hwnd);
+        }
+        _ => (),
+    }
+}
+fn cursor_point(lp: LPARAM) -> (i32, i32) {
+    (
+        (lp & 0xffff) as i16 as i32,
+        ((lp >> 16) & 0xffff) as i16 as i32,
+    )
+}
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            (*(lp as *const CREATESTRUCTW)).lpCreateParams as isize,
+        );
+        return 1;
+    }
+    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if pointer.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *pointer;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+        protocol::WM_CLAY_MASCOT => {
+            let Some(report) = Report::decode(wp) else {
+                return Some(0);
+            };
+            let tip = lp as HWND;
+            if report.gone {
+                if tip == app.tip {
+                    app.tip = std::ptr::null_mut();
+                    app.pet.set_activity(protocol::Activity::Idle);
+                }
+                return Some(0);
+            }
+            // The report comes from the app in front (input methods only
+            // report while their window is in the foreground), so its window
+            // is where the badge's toggle goes, also when the mascot started
+            // after that app was already focused.
+            let sender = GetWindowThreadProcessId(tip, std::ptr::null_mut());
+            let front = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            if report.focus || (sender != 0 && sender == front) {
+                app.tip = tip;
+            }
+            app.pet.set_mode(report.english);
+            app.pet.set_activity(report.activity);
+            if report.poke {
+                app.pet.poke();
+            }
+            if app.visible {
+                paint(app, false);
+                SetTimer(hwnd, 1, app.pet.tick_ms(), None);
+            }
+            Some(0)
+        }
+        WM_TIMER => {
+            follow_foreground(app);
+            if app.visible {
+                app.pet.tick();
+                paint(app, false);
+                SetTimer(hwnd, 1, app.pet.tick_ms(), None);
+            }
+            Some(0)
+        }
+        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let (x, y) = cursor_point(lp);
+            let mut point = POINT { x, y };
+            ScreenToClient(hwnd, &mut point);
+            Some(
+                if !app.visible || app.pet.hit_test(point.x, point.y) == PetHit::Outside {
+                    HTTRANSPARENT as isize
+                } else {
+                    HTCLIENT as isize
+                },
+            )
+        }
+        WM_SETCURSOR => {
+            let dragging = app.pressed.as_ref().is_some_and(|p| p.dragging);
+            let cursor = match app.pet.hovered {
+                _ if dragging => IDC_SIZEALL,
+                Some(PetHit::Badge | PetHit::Sprite | PetHit::Collapse) => IDC_HAND,
+                _ => IDC_ARROW,
+            };
+            SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
+            Some(1)
+        }
+        WM_MOUSEMOVE => {
+            if !app.tracking_leave {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                app.tracking_leave = TrackMouseEvent(&mut track) != 0;
+            }
+            let mut cursor = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut cursor);
+            let threshold = (4.0 * app.pet.scale) as i32;
+            if let Some(press) = app.pressed.as_mut() {
+                let (dx, dy) = (cursor.x - press.cursor.x, cursor.y - press.cursor.y);
+                if !press.dragging && (dx.abs() > threshold || dy.abs() > threshold) {
+                    press.dragging = true;
+                }
+                if press.dragging {
+                    app.corner = POINT {
+                        x: press.origin.x + dx,
+                        y: press.origin.y + dy,
+                    };
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        app.corner.x - app.size.cx,
+                        app.corner.y - app.size.cy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    return Some(0);
+                }
+            }
+            let (x, y) = cursor_point(lp);
+            if app.pet.set_hover(app.pet.hit_test(x, y)) {
+                paint(app, false);
+            }
+            Some(0)
+        }
+        WM_MOUSELEAVE => {
+            app.tracking_leave = false;
+            if app.pressed.is_none() && app.pet.set_hover(PetHit::Outside) {
+                paint(app, false);
+            }
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = cursor_point(lp);
+            let mut cursor = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut cursor);
+            app.pressed = Some(Press {
+                hit: app.pet.hit_test(x, y),
+                cursor,
+                origin: app.corner,
+                dragging: false,
+            });
+            SetCapture(hwnd);
+            Some(0)
+        }
+        WM_LBUTTONUP => {
+            let press = app.pressed.take();
+            ReleaseCapture();
+            let Some(press) = press else {
+                return Some(0);
+            };
+            if press.dragging {
+                dropped(app);
+                return Some(0);
+            }
+            let (x, y) = cursor_point(lp);
+            if app.pet.hit_test(x, y) != press.hit {
+                return Some(0);
+            }
+            match press.hit {
+                PetHit::Badge if tip_in_foreground(app) => {
+                    PostMessageW(app.tip, protocol::WM_CLAY_UI, protocol::UI_TOGGLE_MODE, 0);
+                    app.pet.poke();
+                }
+                // The app in front does not use this input method.
+                PetHit::Badge => app.pet.greet(),
+                PetHit::Sprite if app.pet.collapsed => collapse(app, false),
+                PetHit::Sprite => app.pet.greet(),
+                PetHit::Collapse => collapse(app, true),
+                _ => (),
+            }
+            paint(app, true);
+            SetTimer(hwnd, 1, app.pet.tick_ms(), None);
+            Some(0)
+        }
+        WM_RBUTTONUP => {
+            menu(app);
+            Some(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture lost mid-drag (Alt+Tab, another app grabbed the mouse).
+            if app.pressed.take().is_some_and(|p| p.dragging) {
+                dropped(app);
+            }
+            Some(0)
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if app.visible {
+                place(app);
+                paint(app, true);
+            }
+            Some(0)
+        }
+        WM_ERASEBKGND => Some(1),
+        WM_PAINT => {
+            let mut ps = std::mem::zeroed();
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
+            Some(0)
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, 1);
+            PostQuitMessage(0);
+            Some(0)
+        }
+        _ => None,
+    }));
+    match result {
+        Ok(Some(value)) => value,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
