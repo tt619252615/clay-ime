@@ -4,8 +4,10 @@
 //! tied to any app. The input method in the foreground app reports its mode
 //! and what it is doing (mascot_protocol.rs); clicking the 中/英 badge asks
 //! that input method to switch. When nothing is being typed she does little
-//! things on her own (pet.rs). Hidden only while a full-screen app is in
-//! front. Right-click: collapse, quiet mode, exit.
+//! things on her own (pet.rs). She stays on top of every window, maximized
+//! ones included; only a real full-screen app (video, game, slide show) on
+//! her monitor hides her, unless 全屏时也显示 is on. Right-click: collapse,
+//! quiet mode, full screen, exit.
 #![windows_subsystem = "windows"]
 
 #[path = "../../native-tip/src/gdi.rs"]
@@ -42,10 +44,37 @@ const STATE_KEY: &str = "Software\\ClayIME\\DesktopMascot";
 const MENU_COLLAPSE: usize = 1;
 const MENU_QUIET: usize = 2;
 const MENU_EXIT: usize = 3;
+const MENU_FULLSCREEN: usize = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Rare events only (hidden for / back from full screen), appended to the
+/// file the input method writes. Window class names only, never titles.
+fn log(code: &str, detail: &str) {
+    use std::io::Write;
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let folder = std::path::PathBuf::from(base).join("ClayIME");
+    let _ = std::fs::create_dir_all(&folder);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("diagnostics.log"))
+    {
+        let _ = writeln!(
+            file,
+            "{now} pid={} mascot_{code} {detail}",
+            std::process::id()
+        );
+    }
 }
 
 /// %LOCALAPPDATA%\ClayIME\settings.json, shared with the input method.
@@ -157,6 +186,10 @@ struct App {
     /// Message window of the input method in the app that reported focus
     /// last: where the badge's 中/英 toggle goes.
     tip: HWND,
+    /// 全屏时也显示: stay up even over full-screen apps.
+    over_fullscreen: bool,
+    /// Window class of the full-screen app she is hiding from.
+    hidden_for: Option<String>,
 }
 thread_local! {
     static APP: Cell<*mut App> = const { Cell::new(std::ptr::null_mut()) };
@@ -210,11 +243,15 @@ fn main() {
             theme_checked: None,
             painted: None,
             tip: std::ptr::null_mut(),
+            over_fullscreen: read_value("OverFullScreen").is_some_and(|v| v != 0),
+            hidden_for: None,
         }));
         APP.with(|cell| cell.set(app));
         if create_window(&mut *app).is_null() {
             return;
         }
+        // Her monitor decides which full-screen apps she hides from.
+        place(&mut *app);
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -270,31 +307,57 @@ unsafe fn create_window(app: &mut App) -> HWND {
     app.hwnd
 }
 
-/// A full-screen game or video is in front: stay out of the way.
-unsafe fn foreground_fullscreen() -> bool {
+/// The window class of a real full-screen app (video, game, slide show) in
+/// front on her monitor, if there is one: she gets out of its way.
+///
+/// Maximized windows never count. They fill the whole monitor when the
+/// taskbar auto-hides or sits on another monitor, which used to hide her
+/// behind every app; she stays on top of them. Full-screen modes restore the
+/// window and drop its title bar first (browsers' F11 and video full screen,
+/// players, games, slide shows), so that is what this looks for.
+unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     let foreground = GetForegroundWindow();
-    let app = APP.with(|a| a.get());
-    if foreground.is_null() || (!app.is_null() && foreground == (*app).hwnd) {
-        return false;
+    if app.over_fullscreen || foreground.is_null() || foreground == app.hwnd {
+        return None;
     }
-    let mut class = [0u16; 16];
+    let mut class = [0u16; 64];
     let length = GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
     let class = String::from_utf16_lossy(&class[..length]);
-    if class == "Progman" || class == "WorkerW" {
-        return false; // the desktop itself covers the screen
+    // The desktop itself covers the screen; the taskbar spans it.
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return None;
+    }
+    let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
+    if IsZoomed(foreground) != 0 || style & WS_CAPTION == WS_CAPTION {
+        return None;
+    }
+    // Full screen on another monitor leaves hers alone.
+    let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL);
+    let hers = MonitorFromPoint(
+        POINT {
+            x: app.corner.x - 1,
+            y: app.corner.y - 1,
+        },
+        MONITOR_DEFAULTTONEAREST,
+    );
+    if monitor.is_null() || monitor != hers {
+        return None;
     }
     let mut rect: RECT = std::mem::zeroed();
-    let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if GetWindowRect(foreground, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
-        return false;
+        return None;
     }
     let screen = info.rcMonitor;
-    rect.left <= screen.left
+    (rect.left <= screen.left
         && rect.top <= screen.top
         && rect.right >= screen.right
-        && rect.bottom >= screen.bottom
+        && rect.bottom >= screen.bottom)
+        .then_some(class)
 }
 unsafe extern "system" fn foreground_changed(
     _hook: HWINEVENTHOOK,
@@ -308,17 +371,45 @@ unsafe extern "system" fn foreground_changed(
     let app = APP.with(|a| a.get());
     if !app.is_null() {
         follow_foreground(&mut *app);
+        // An always-on-top app that just came forward went above her.
+        raise(&*app);
     }
 }
+/// Hide for a full-screen app in front, show otherwise. Runs on every
+/// foreground change and animation tick: a window can go full screen (F11)
+/// without the foreground changing.
 unsafe fn follow_foreground(app: &mut App) {
-    if foreground_fullscreen() {
+    if let Some(class) = fullscreen_in_front(app) {
+        if app.hidden_for.is_none() {
+            log("hidden_fullscreen", &format!("class={class}"));
+        }
+        app.hidden_for = Some(class);
         hide(app);
         if !app.hwnd.is_null() {
             // No event announces the end of full screen: look again.
             SetTimer(app.hwnd, 1, 1000, None);
         }
     } else {
+        if let Some(class) = app.hidden_for.take() {
+            log("back_from_fullscreen", &format!("class={class}"));
+        }
         show(app);
+    }
+}
+/// Top of the always-on-top windows, without taking the focus. Only on
+/// show and foreground changes, so she never covers menus the app in front
+/// opens over her.
+unsafe fn raise(app: &App) {
+    if app.visible && !app.hwnd.is_null() {
+        SetWindowPos(
+            app.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }
 /// The input method that reported last belongs to the foreground app.
@@ -389,6 +480,7 @@ unsafe fn show(app: &mut App) {
     app.visible = true;
     paint(app, true);
     ShowWindow(app.hwnd, SW_SHOWNOACTIVATE);
+    raise(app);
     SetTimer(app.hwnd, 1, app.pet.tick_ms(), None);
 }
 unsafe fn hide(app: &mut App) {
@@ -437,6 +529,7 @@ unsafe fn paint(app: &mut App, force: bool) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        // Moves and resizes the window too; the z-order is left to raise().
         UpdateLayeredWindow(
             app.hwnd,
             std::ptr::null_mut(),
@@ -447,15 +540,6 @@ unsafe fn paint(app: &mut App, force: bool) {
             0,
             &blend,
             ULW_ALPHA,
-        );
-        SetWindowPos(
-            app.hwnd,
-            HWND_TOPMOST,
-            position.x,
-            position.y,
-            width,
-            height,
-            SWP_NOACTIVATE,
         );
     }
     SelectObject(dc, old);
@@ -488,6 +572,7 @@ unsafe fn menu(app: &mut App) {
         "收起成小头像"
     });
     let quiet_text = wide("安静模式（不做小动作）");
+    let fullscreen_text = wide("全屏时也显示（看视频、玩游戏时不躲开）");
     let exit_text = wide("退出桌面陶陶（下次登录再出现）");
     AppendMenuW(menu, MF_STRING, MENU_COLLAPSE, collapse_text.as_ptr());
     AppendMenuW(
@@ -495,6 +580,12 @@ unsafe fn menu(app: &mut App) {
         MF_STRING | if app.pet.animations { 0 } else { MF_CHECKED },
         MENU_QUIET,
         quiet_text.as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | if app.over_fullscreen { MF_CHECKED } else { 0 },
+        MENU_FULLSCREEN,
+        fullscreen_text.as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
@@ -525,6 +616,11 @@ unsafe fn menu(app: &mut App) {
             app.pet.animations = !app.pet.animations;
             write_value("Quiet", (!app.pet.animations) as u32);
             paint(app, true);
+        }
+        MENU_FULLSCREEN => {
+            app.over_fullscreen = !app.over_fullscreen;
+            write_value("OverFullScreen", app.over_fullscreen as u32);
+            follow_foreground(app);
         }
         MENU_EXIT => {
             DestroyWindow(app.hwnd);
