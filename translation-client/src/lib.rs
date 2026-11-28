@@ -20,23 +20,52 @@ pub struct TranslationResult {
 
 /// Call on a worker thread. Does not touch COM objects or target application text.
 pub fn translate(worker: PathBuf, id: u64, text: String) -> Result<String, String> {
-    translate_inner(worker, id, text, Arc::new(AtomicBool::new(false)))
+    translate_inner(
+        worker,
+        id,
+        text,
+        Target::English,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Language the worker translates into. English is the input-method default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    English,
+    Chinese,
+}
+impl Target {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Chinese => "zh",
+        }
+    }
+}
+
+fn request_bytes(id: u64, text: &str, target: Target) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(
+        &serde_json::json!({"version":1,"id":id,"text":text,"target":target.code()}),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn translate_inner(
     worker: PathBuf,
     id: u64,
     text: String,
+    target: Target,
     cancelled: Arc<AtomicBool>,
 ) -> Result<String, String> {
     if cancelled.load(Ordering::Acquire) {
         return Err("翻译已取消".into());
     }
     if text.trim().is_empty() || text.chars().count() > 12000 {
-        return Err("中文草稿为空或超过 12000 字".into());
+        return Err("要翻译的文字为空或超过 12000 字".into());
     }
-    let request = serde_json::to_vec(&serde_json::json!({"version":1,"id":id,"text":text}))
-        .map_err(|e| e.to_string())?;
+    let request = request_bytes(id, &text, target)?;
     if request.len() > 65536 {
         return Err("翻译请求编码后过大，中文草稿已保留".into());
     }
@@ -178,7 +207,42 @@ impl Drop for TranslationJob {
     }
 }
 
+/// Ask the worker to load the model without translating anything. Detached:
+/// the caller never waits, and the child is killed if it outlives the deadline.
+pub fn warm_up(worker: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("clay-translate-warmup".into())
+        .spawn(move || {
+            let mut command = Command::new(worker);
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            command.creation_flags(0x08000000);
+            let Ok(mut child) = command.spawn() else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(br#"{"version":1,"id":0,"text":"","warmup":true}"#);
+            }
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < deadline {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+}
+
 pub fn start(worker: PathBuf, id: u64, text: String) -> TranslationJob {
+    start_to(worker, id, text, Target::English)
+}
+
+pub fn start_to(worker: PathBuf, id: u64, text: String, target: Target) -> TranslationJob {
     let (tx, rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let token = cancelled.clone();
@@ -186,7 +250,7 @@ pub fn start(worker: PathBuf, id: u64, text: String) -> TranslationJob {
     if let Err(error) = std::thread::Builder::new()
         .name("clay-translate-job".into())
         .spawn(move || {
-            let result = translate_inner(worker, id, text, token);
+            let result = translate_inner(worker, id, text, target, token);
             let _ = result_tx.send(TranslationResult { id, result });
         })
     {
@@ -205,6 +269,16 @@ pub fn start(worker: PathBuf, id: u64, text: String) -> TranslationJob {
 mod tests {
     use super::*;
     #[test]
+    fn requests_name_their_target_language() {
+        let value: serde_json::Value =
+            serde_json::from_slice(&request_bytes(7, "hello", Target::Chinese).unwrap()).unwrap();
+        assert_eq!(value["target"], "zh");
+        assert_eq!(value["id"], 7);
+        let value: serde_json::Value =
+            serde_json::from_slice(&request_bytes(8, "你好", Target::default()).unwrap()).unwrap();
+        assert_eq!(value["target"], "en");
+    }
+    #[test]
     fn protocol_requires_matching_id_and_nonempty_translation() {
         assert_eq!(
             decode_response(br#"{"version":1,"id":3,"translation":"Hello"}"#, 3).unwrap(),
@@ -220,6 +294,7 @@ mod tests {
             PathBuf::from("nonexistent.exe"),
             1,
             "你好".into(),
+            Target::English,
             Arc::new(AtomicBool::new(true)),
         );
         assert_eq!(result.unwrap_err(), "翻译已取消");
