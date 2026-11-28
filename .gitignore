@@ -1,12 +1,13 @@
 /target/
 /.tools/
 /dist/
+/crates/legacy-panel/dist/
 *.log
 **/target/
 /outputs/install-backups/
 /tsf-session*.json
-/rime-engine/test-user-data/
-/rime-engine/setup-clean-*/
+/crates/rime-engine/test-user-data/
+/crates/rime-engine/setup-clean-*/
 
 # Local build/runtime data; never commit user input or registration snapshots.
 /outputs/
@@ -26,8 +27,8 @@
 /vendor/rime/build/
 *.exe
 /assets/style-reference.png
-/rime-host/ipc-smoke-results.json
+/crates/rime-host/ipc-smoke-results.json
 *.dll
-/rime-host/test-data/
-/rime-engine/setup-test-user-data/
+/crates/rime-host/test-data/
+/crates/rime-engine/setup-test-user-data/
 *.bak

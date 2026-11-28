@@ -4,7 +4,7 @@ Rust + egui 的 Windows 本地中文→英文输入辅助工具。暖白、陶�
 
 ## 当前版本的真实边界
 
-这是 **快捷输入浮窗，不是注册到 Windows 语言栏的 TSF 输入法**。中文输入继续使用你的微软拼音等系统输入法。最终 TSF 版本仍在计划中，见 `PLAN.md` 和 `docs/TSF-PLAN.md`。
+这是 **快捷输入浮窗，不是注册到 Windows 语言栏的 TSF 输入法**。中文输入继续使用你的微软拼音等系统输入法。最终 TSF 版本仍在计划中，见 [PLAN.md](PLAN.md) 和 [TSF-PLAN.md](TSF-PLAN.md)。
 
 ## 使用
 
@@ -33,12 +33,12 @@ Rust + egui 的 Windows 本地中文→英文输入辅助工具。暖白、陶�
 依赖 Windows x64、Rust MSVC 工具链、Visual C++ Build Tools / Windows SDK。当前工具链隔离安装在项目 `.tools`，不修改系统 PATH。
 
 ```powershell
-cd C:\Users\t1573\Documents\workspace\clay-ime
-.\build.ps1
+cd <仓库目录>
+.\crates\legacy-panel\build.ps1
 # 本机 Ollama 集成测试（将固定非敏感样例写到 smoke-test.json）
-.\target\release\clay-ime.exe --smoke-test
+.\crates\legacy-panel\dist\Clay.exe --smoke-test
 ```
 
-该测试不会向其他应用注入文本；真实回填需要在独立测试窗口验收。`Cargo.lock` 固定依赖版本。删除项目文件即可移除浮窗版（先退出程序）；未注册系统输入法、未改注册表。
+该测试不会向其他应用注入文本；真实回填需要在独立测试窗口验收。`crates/legacy-panel/Cargo.lock` 固定依赖版本。删除项目文件即可移除浮窗版（先退出程序）；未注册系统输入法、未改注册表。
 
 参考：[Ollama Chat API](https://docs.ollama.com/api/chat)、[egui](https://github.com/emilk/egui)、[微软 TSF](https://learn.microsoft.com/en-us/windows/win32/tsf/text-services-framework)。
