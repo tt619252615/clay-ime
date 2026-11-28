@@ -73,8 +73,10 @@ const SUB_H: f32 = 18.0;
 const PREEDIT_PX: f32 = 15.0;
 const CAND_PX: f32 = 19.0;
 const LABEL_PX: f32 = 12.0;
-const HINT_PX: f32 = 12.0;
-const CHIP_PX: f32 = 11.0;
+/// Hints and status lines; desktop Taotao's status text too.
+pub const HINT_PX: f32 = 12.0;
+/// The 中/英 chip; desktop Taotao's badge too.
+pub const CHIP_PX: f32 = 11.0;
 const TITLE_PX: f32 = 16.0;
 const CELL_PAD: f32 = 9.0;
 const CELL_GAP: f32 = 2.0;

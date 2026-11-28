@@ -35,6 +35,7 @@ use windows_sys::Win32::{
         Accessibility::{SetWinEventHook, HWINEVENTHOOK},
         HiDpi::*,
         Input::KeyboardAndMouse::*,
+        Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN},
         WindowsAndMessaging::*,
     },
 };
@@ -188,7 +189,7 @@ struct App {
     tip: HWND,
     /// 全屏时也显示: stay up even over full-screen apps.
     over_fullscreen: bool,
-    /// Window class of the full-screen app she is hiding from.
+    /// The full-screen app she is hiding from (class, how it was recognized).
     hidden_for: Option<String>,
 }
 thread_local! {
@@ -307,14 +308,16 @@ unsafe fn create_window(app: &mut App) -> HWND {
     app.hwnd
 }
 
-/// The window class of a real full-screen app (video, game, slide show) in
-/// front on her monitor, if there is one: she gets out of its way.
+/// Why she is hiding, if a full-screen app (video, game, slide show) is in
+/// front on her monitor: its window class and how it was recognized.
 ///
-/// Maximized windows never count. They fill the whole monitor when the
-/// taskbar auto-hides or sits on another monitor, which used to hide her
-/// behind every app; she stays on top of them. Full-screen modes restore the
-/// window and drop its title bar first (browsers' F11 and video full screen,
-/// players, games, slide shows), so that is what this looks for.
+/// Ordinary maximized windows never count: they keep their title bar and
+/// fill the whole monitor when the taskbar auto-hides or sits on another
+/// monitor; she stays on top of them. Any other window covering her whole
+/// monitor does (browsers' F11 and video full screen, players, games), title
+/// bar or not, and so does whatever Windows itself treats as full screen:
+/// the signal that sends the taskbar behind a video, which also covers
+/// exclusive-mode (D3D) players and games.
 unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     let foreground = GetForegroundWindow();
     if app.over_fullscreen || foreground.is_null() || foreground == app.hwnd {
@@ -330,10 +333,6 @@ unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     ) {
         return None;
     }
-    let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
-    if IsZoomed(foreground) != 0 || style & WS_CAPTION == WS_CAPTION {
-        return None;
-    }
     // Full screen on another monitor leaves hers alone.
     let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL);
     let hers = MonitorFromPoint(
@@ -346,18 +345,47 @@ unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     if monitor.is_null() || monitor != hers {
         return None;
     }
+    let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
+    let maximized = IsZoomed(foreground) != 0 && style & WS_CAPTION == WS_CAPTION;
     let mut rect: RECT = std::mem::zeroed();
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if GetWindowRect(foreground, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
-        return None;
+    let covers = GetWindowRect(foreground, &mut rect) != 0
+        && GetMonitorInfoW(monitor, &mut info) != 0
+        && rect.left <= info.rcMonitor.left
+        && rect.top <= info.rcMonitor.top
+        && rect.right >= info.rcMonitor.right
+        && rect.bottom >= info.rcMonitor.bottom;
+    // "Busy" does not say which monitor: trusted only with a single one, so a
+    // video full screen on the other monitor never hides her here.
+    let single_monitor = GetSystemMetrics(SM_CMONITORS) <= 1;
+    let via = match shell_state() {
+        _ if covers && !maximized => "window",
+        QUNS_RUNNING_D3D_FULL_SCREEN => "exclusive",
+        QUNS_BUSY if !maximized && single_monitor => "shell",
+        _ => return None,
+    };
+    Some(format!("class={class} via={via}"))
+}
+/// Windows' own "a full-screen app is in front" state, asked at most once a
+/// second (the answer comes from the shell).
+fn shell_state() -> i32 {
+    thread_local! {
+        static LAST: Cell<Option<(Instant, i32)>> = const { Cell::new(None) };
     }
-    let screen = info.rcMonitor;
-    (rect.left <= screen.left
-        && rect.top <= screen.top
-        && rect.right >= screen.right
-        && rect.bottom >= screen.bottom)
-        .then_some(class)
+    LAST.with(|last| {
+        if let Some((at, state)) = last.get() {
+            if at.elapsed().as_millis() < 1000 {
+                return state;
+            }
+        }
+        let mut state = 0;
+        if unsafe { SHQueryUserNotificationState(&mut state) } < 0 {
+            state = 0;
+        }
+        last.set(Some((Instant::now(), state)));
+        state
+    })
 }
 unsafe extern "system" fn foreground_changed(
     _hook: HWINEVENTHOOK,
@@ -381,7 +409,7 @@ unsafe extern "system" fn foreground_changed(
 unsafe fn follow_foreground(app: &mut App) {
     if let Some(class) = fullscreen_in_front(app) {
         if app.hidden_for.is_none() {
-            log("hidden_fullscreen", &format!("class={class}"));
+            log("hidden_fullscreen", &class);
         }
         app.hidden_for = Some(class);
         hide(app);
@@ -391,7 +419,7 @@ unsafe fn follow_foreground(app: &mut App) {
         }
     } else {
         if let Some(class) = app.hidden_for.take() {
-            log("back_from_fullscreen", &format!("class={class}"));
+            log("back_from_fullscreen", &class);
         }
         show(app);
     }
@@ -412,14 +440,33 @@ unsafe fn raise(app: &App) {
         );
     }
 }
-/// The input method that reported last belongs to the foreground app.
-unsafe fn tip_in_foreground(app: &App) -> bool {
+/// Threads that keys typed now go to: the one owning the foreground window,
+/// and the one owning the keyboard focus inside it when that is another
+/// thread (Store apps under ApplicationFrameHost, WebView2, other
+/// cross-thread child windows). Zero when nothing is in front.
+unsafe fn keyboard_threads() -> (u32, u32) {
     let foreground = GetForegroundWindow();
-    !app.tip.is_null()
-        && !foreground.is_null()
-        && IsWindow(app.tip) != 0
-        && GetWindowThreadProcessId(app.tip, std::ptr::null_mut())
-            == GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+    if foreground.is_null() {
+        return (0, 0);
+    }
+    let front = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+    let mut info: GUITHREADINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let focus = if GetGUIThreadInfo(front, &mut info) != 0 && !info.hwndFocus.is_null() {
+        GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut())
+    } else {
+        front
+    };
+    (front, focus)
+}
+/// The input method that reported last is the one keys go to now.
+unsafe fn tip_in_foreground(app: &App) -> bool {
+    if app.tip.is_null() || IsWindow(app.tip) == 0 {
+        return false;
+    }
+    let tip = GetWindowThreadProcessId(app.tip, std::ptr::null_mut());
+    let (front, focus) = keyboard_threads();
+    tip != 0 && (tip == front || tip == focus)
 }
 
 /// Size for the monitor the corner is on, and keep her inside that monitor's
@@ -666,9 +713,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // is where the badge's toggle goes, also when the mascot started
             // after that app was already focused.
             let sender = GetWindowThreadProcessId(tip, std::ptr::null_mut());
-            let front = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
-            if report.focus || (sender != 0 && sender == front) {
+            let (front, focus) = keyboard_threads();
+            if report.focus || (sender != 0 && (sender == front || sender == focus)) {
                 app.tip = tip;
+            }
+            if report.english != (app.pet.mode == skin::InputMode::English) {
+                log(
+                    "mode_report",
+                    if report.english { "english" } else { "chinese" },
+                );
             }
             app.pet.set_mode(report.english);
             app.pet.set_activity(report.activity);
