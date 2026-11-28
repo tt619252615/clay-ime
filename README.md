@@ -117,6 +117,25 @@ cd <your-checkout>\clay-ime
 当前项目按 Draft PR 维护，尚未达到稳定发布条件。旧 TIP 与新 broker 路径冲突已实际复现；不要仅强杀 broker 后宣称热更新成功。快捷键配置、应用兼容及字体视觉验收仍待完善。详见 [已知问题](docs/KNOWN-ISSUES.md)。本机测试记录不等同远端 CI 通过。
 
 
+### 热更新：已打开的应用不用重启
+
+只改了输入法 DLL（候选条、按键、翻译、动画）时：
+
+```powershell
+.\build-native.ps1 -Version 0.3.1 -CompatibleBrokerVersion 0.2.2
+.\hot-update-native.ps1 -NewVersion 0.3.1
+```
+
+已经打开的应用约 1 秒内换成新版本；正在打字、翻译或显示卡片时等空闲再换，不会打断输入。不用关闭应用、不用重启电脑。回退：用旧版本号再运行一次 `hot-update-native.ps1`。每个应用换版本后会在 `%LOCALAPPDATA%\ClayIME\diagnostics.log` 记一行 `loader_hot_update_applied 0.3.0 -> 0.3.1`。
+
+原理：注册的 DLL 换成固定的 `clay_tip_loader.dll`（热更新加载器）。它从 `HKCU\Software\ClayIME\HotTip` 读出当前要用的 `clay_tip.dll`，每秒检查一次版本号，空闲时在原线程里停用旧输入法、启用新输入法。
+
+- 第一次运行 `hot-update-native.ps1` 会把注册切到加载器；在此之前已打开的应用还需要最后重启一次，之后的更新都不用。
+- 新 DLL 加载失败时，应用继续用当前版本，不会失去输入法。
+- 旧 DLL 不会从应用里卸载（DLL 正在用时卸载不安全），每次更新每个应用多占几 MB，应用退出后释放。
+- 以管理员身份运行的应用不读当前用户的热更新指针，始终使用加载器所在包里的版本。
+- 拼音服务（rime-host）协议或词库变了时不能热更新，仍按下面的兼容升级或完整升级流程。
+
 ### 复用现有拼音服务的免注销升级
 
 当变更仅涉及 TIP/界面/翻译且确认旧 broker 的协议、词库及候选行为兼容时，可构建兼容包：

@@ -33,6 +33,8 @@ const SERVICE: GUID = GUID::from_u128(0xb8d7a560_7e4f_4aa8_9cf4_68a214e1f715);
 const PROFILE: GUID = GUID::from_u128(0x54df4125_6c30_4b0f_a5b2_9c29d41aa793);
 const LANG: u16 = 0x0804;
 const CLSID_KEY: &str = r"Software\Classes\CLSID\{B8D7A560-7E4F-4AA8-9CF4-68A214E1F715}";
+/// Read by clay_tip_loader.dll: which clay_tip.dll running apps should use.
+const HOT_KEY: &str = r"Software\ClayIME\HotTip";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn current_user_sid() -> Result<String> {
@@ -887,6 +889,66 @@ fn status() -> Result<()> {
     Ok(())
 }
 
+fn file_named(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+/// Hot update: point the registered loader at another clay_tip.dll. Every
+/// running app switches within about a second, once nothing is being typed
+/// there. Switching to an older package is the rollback.
+fn hot_switch(dll: &Path) -> Result<()> {
+    let dll = canonical_dll(dll)?;
+    if !file_named(&dll, "clay_tip.dll") {
+        return Err("Expected the clay_tip.dll of a package".into());
+    }
+    confirm_clay_profile()?;
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let server = root.open_subkey_with_flags(format!(r"{CLSID_KEY}\InprocServer32"), KEY_READ)?;
+    let (_, registered) = current_pointer(&server)?;
+    if !file_named(&registered, "clay_tip_loader.dll") {
+        return Err("Hot updates are not enabled: the registered DLL is not clay_tip_loader.dll (hot-update-native.ps1 switches to it once)".into());
+    }
+    probe(&dll, false).map_err(|e| format!("New DLL basic COM probe: {e}"))?;
+    let (key, _) = root.create_subkey(HOT_KEY)?;
+    let previous: Option<OsString> = key.get_value("Dll").ok();
+    let generation: u32 = key.get_value("Generation").unwrap_or(0);
+    if let Some(previous) = &previous {
+        key.set_value("Previous", previous)?;
+    }
+    key.set_value("Dll", &dll.as_os_str())?;
+    // Written last: running apps react to the generation, not to the path.
+    key.set_value("Generation", &generation.wrapping_add(1))?;
+    println!("Hot update pointer: {}", dll.display());
+    if let Some(previous) = previous {
+        println!("Previous: {}", Path::new(&previous).display());
+    }
+    println!("Running apps switch within about a second once idle; nothing else changed.");
+    Ok(())
+}
+
+fn hot_status() -> Result<()> {
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    match root.open_subkey_with_flags(HOT_KEY, KEY_READ) {
+        Ok(key) => {
+            let dll: OsString = key.get_value("Dll")?;
+            let generation: u32 = key.get_value("Generation").unwrap_or(0);
+            println!(
+                "Hot update DLL: {} (generation {generation})",
+                Path::new(&dll).display()
+            );
+            if let Ok(previous) = key.get_value::<OsString, _>("Previous") {
+                println!("Previous: {}", Path::new(&previous).display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("Hot update pointer: absent (the loader uses the clay_tip.dll next to it)")
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 fn validate_dll(bytes: &[u8]) -> Result<()> {
     if bytes.get(..2) != Some(b"MZ") {
         return Err("Not a PE image".into());
@@ -911,7 +973,7 @@ fn validate_dll(bytes: &[u8]) -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("clay-registrar --user-sid | --register <dll-path> [--expected-user-sid <hex>] | --enable | --unregister [--expected-user-sid <hex>] | --status | --probe <dll-path> | --probe-activate <dll-path> | --activate-session <workspace-json> | --restore-session <workspace-json> | --upgrade-dll <new-dll> <expected-old-dll> <workspace-backup.json> | --rollback-dll <workspace-backup.json>\nHKCU COM; TSF profile registration may require administrator permission. No default changes or automatic elevation.");
+        println!("clay-registrar --user-sid | --register <dll-path> [--expected-user-sid <hex>] | --enable | --unregister [--expected-user-sid <hex>] | --status | --probe <dll-path> | --probe-activate <dll-path> | --activate-session <workspace-json> | --restore-session <workspace-json> | --upgrade-dll <new-dll> <expected-old-dll> <workspace-backup.json> | --rollback-dll <workspace-backup.json> | --hot-switch <clay_tip.dll> | --hot-status\nHKCU COM; TSF profile registration may require administrator permission. No default changes or automatic elevation.");
         return Ok(());
     }
     if args.as_slice() == [OsString::from("--user-sid")] {
@@ -941,7 +1003,9 @@ fn run() -> Result<()> {
         [cmd, backup] if cmd == "--rollback-dll" => rollback_dll(Path::new(backup)),
         [cmd] if cmd == "--unregister" => unregister(),
         [cmd] if cmd == "--enable" => enable(),
-        [cmd] if cmd == "--status" => status(),
+        [cmd] if cmd == "--status" => status().and_then(|_| hot_status()),
+        [cmd, path] if cmd == "--hot-switch" => hot_switch(Path::new(path)),
+        [cmd] if cmd == "--hot-status" => hot_status(),
         _ => Err("Usage: clay-registrar --register <dll-path> | --unregister [--expected-user-sid <hex>] | --status | --probe <dll-path>".into()),
     }
 }
