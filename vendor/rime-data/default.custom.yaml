@@ -1,0 +1,6 @@
+patch:
+  schema_list:
+    - schema: clay_pinyin
+  menu/page_size: 5
+  ascii_composer/switch_key/Shift_L: noop
+  ascii_composer/switch_key/Shift_R: noop
