@@ -379,9 +379,13 @@ pub fn reaction_for(before: &str, after: &str) -> Option<Reaction> {
     if before == after {
         return None;
     }
+    // The schema shows lv/nv as lü/nü (preedit_format): ü is a pinyin letter.
+    fn pinyin(c: &char) -> bool {
+        c.is_ascii_alphabetic() || matches!(c, 'ü' | 'Ü')
+    }
     let count = |text: &str, keep: fn(&char) -> bool| text.chars().filter(keep).count();
-    let letters = |text: &str| count(text, |c| c.is_ascii_alphabetic());
-    let chinese = |text: &str| count(text, |c| !c.is_ascii());
+    let letters = |text: &str| count(text, pinyin);
+    let chinese = |text: &str| count(text, |c| !c.is_ascii() && !pinyin(c));
     let meaningful = |text: &str| count(text, |c| *c != ' ' && *c != '\'');
     Some(
         if chinese(after) > chinese(before) && letters(after) < letters(before) {
@@ -2297,6 +2301,11 @@ mod tests {
             ("我明天", "我明天，", Some(Key)),
             ("我明天用", "我明天用P", Some(Key)),
             ("ni hao", "ni hao", None),
+            // ü is pinyin, not Chinese (lv shows as lü).
+            ("l", "lü", Some(Key)),
+            ("lü", "绿", Some(Pick)),
+            ("nü ren", "女ren", Some(Pick)),
+            ("lü", "l", Some(Erase)),
         ] {
             assert_eq!(reaction_for(before, after), expected, "{before} -> {after}");
         }
