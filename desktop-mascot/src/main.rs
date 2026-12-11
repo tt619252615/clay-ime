@@ -35,6 +35,7 @@ use windows_sys::Win32::{
         Accessibility::{SetWinEventHook, HWINEVENTHOOK},
         HiDpi::*,
         Input::KeyboardAndMouse::*,
+        Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN},
         WindowsAndMessaging::*,
     },
 };
@@ -51,8 +52,9 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Rare events only (hidden for / back from full screen), appended to the
-/// file the input method writes. Window class names only, never titles.
+/// Occasional events (hidden for / back from full screen, 中/英 changes),
+/// appended to the file the input method writes. Window class names and the
+/// mode only, never titles or text.
 fn log(code: &str, detail: &str) {
     use std::io::Write;
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
@@ -188,7 +190,7 @@ struct App {
     tip: HWND,
     /// 全屏时也显示: stay up even over full-screen apps.
     over_fullscreen: bool,
-    /// Window class of the full-screen app she is hiding from.
+    /// The full-screen app she is hiding from (class, how it was recognized).
     hidden_for: Option<String>,
 }
 thread_local! {
@@ -307,14 +309,16 @@ unsafe fn create_window(app: &mut App) -> HWND {
     app.hwnd
 }
 
-/// The window class of a real full-screen app (video, game, slide show) in
-/// front on her monitor, if there is one: she gets out of its way.
+/// Why she is hiding, if a full-screen app (video, game, slide show) is in
+/// front on her monitor: its window class and how it was recognized.
 ///
-/// Maximized windows never count. They fill the whole monitor when the
-/// taskbar auto-hides or sits on another monitor, which used to hide her
-/// behind every app; she stays on top of them. Full-screen modes restore the
-/// window and drop its title bar first (browsers' F11 and video full screen,
-/// players, games, slide shows), so that is what this looks for.
+/// Ordinary maximized windows never count: they keep their title bar and
+/// fill the whole monitor when the taskbar auto-hides or sits on another
+/// monitor; she stays on top of them. Any other window covering her whole
+/// monitor does (browsers' F11 and video full screen, players, games), title
+/// bar or not, and so does whatever Windows itself treats as full screen:
+/// the signal that sends the taskbar behind a video, which also covers
+/// exclusive-mode (D3D) players and games.
 unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     let foreground = GetForegroundWindow();
     if app.over_fullscreen || foreground.is_null() || foreground == app.hwnd {
@@ -330,10 +334,6 @@ unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     ) {
         return None;
     }
-    let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
-    if IsZoomed(foreground) != 0 || style & WS_CAPTION == WS_CAPTION {
-        return None;
-    }
     // Full screen on another monitor leaves hers alone.
     let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL);
     let hers = MonitorFromPoint(
@@ -346,18 +346,100 @@ unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
     if monitor.is_null() || monitor != hers {
         return None;
     }
-    let mut rect: RECT = std::mem::zeroed();
+    let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
+    let captioned = style & WS_CAPTION == WS_CAPTION;
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if GetWindowRect(foreground, &mut rect) == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
+    let mut window: RECT = std::mem::zeroed();
+    let mut client: RECT = std::mem::zeroed();
+    let mut origin = POINT { x: 0, y: 0 };
+    if GetMonitorInfoW(monitor, &mut info) == 0
+        || GetWindowRect(foreground, &mut window) == 0
+        || GetClientRect(foreground, &mut client) == 0
+        || ClientToScreen(foreground, &mut origin) == 0
+    {
         return None;
     }
-    let screen = info.rcMonitor;
-    (rect.left <= screen.left
-        && rect.top <= screen.top
-        && rect.right >= screen.right
-        && rect.bottom >= screen.bottom)
-        .then_some(class)
+    let client = RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    };
+    let looks = full_screen_look(
+        window,
+        client,
+        info.rcMonitor,
+        captioned,
+        IsZoomed(foreground) != 0,
+    );
+    // "Busy" does not say which monitor: trusted only with a single one, so a
+    // video full screen on the other monitor never hides her here.
+    let single_monitor = GetSystemMetrics(SM_CMONITORS) <= 1;
+    let via = match shell_state() {
+        _ if looks == FullScreenLook::Covers => "window",
+        QUNS_RUNNING_D3D_FULL_SCREEN => "exclusive",
+        QUNS_BUSY if looks != FullScreenLook::Ordinary && single_monitor => "shell",
+        _ => return None,
+    };
+    Some(format!("class={class} via={via}"))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullScreenLook {
+    /// Covers the whole monitor like a full-screen app.
+    Covers,
+    /// An ordinary window that shows its title bar: maximized, or sized to
+    /// fill the monitor by hand or by a window manager (FancyZones). Window
+    /// rectangles include the invisible resize borders, so such a window's
+    /// rectangle covers the monitor too.
+    Ordinary,
+    /// Neither: smaller than the monitor without a title bar.
+    Other,
+}
+/// How the window in front looks on its monitor (screen coordinates).
+/// Players that keep the caption style in full screen move the title bar off
+/// the monitor, so their client area covers it; an ordinary window's title
+/// bar stays on screen.
+fn full_screen_look(
+    window: RECT,
+    client: RECT,
+    monitor: RECT,
+    captioned: bool,
+    maximized: bool,
+) -> FullScreenLook {
+    let covers = |r: &RECT| {
+        r.left <= monitor.left
+            && r.top <= monitor.top
+            && r.right >= monitor.right
+            && r.bottom >= monitor.bottom
+    };
+    if captioned && (maximized || !covers(&client)) {
+        FullScreenLook::Ordinary
+    } else if covers(&window) {
+        FullScreenLook::Covers
+    } else {
+        FullScreenLook::Other
+    }
+}
+/// Windows' own "a full-screen app is in front" state, asked at most once a
+/// second (the answer comes from the shell).
+fn shell_state() -> i32 {
+    thread_local! {
+        static LAST: Cell<Option<(Instant, i32)>> = const { Cell::new(None) };
+    }
+    LAST.with(|last| {
+        if let Some((at, state)) = last.get() {
+            if at.elapsed().as_millis() < 1000 {
+                return state;
+            }
+        }
+        let mut state = 0;
+        if unsafe { SHQueryUserNotificationState(&mut state) } < 0 {
+            state = 0;
+        }
+        last.set(Some((Instant::now(), state)));
+        state
+    })
 }
 unsafe extern "system" fn foreground_changed(
     _hook: HWINEVENTHOOK,
@@ -381,7 +463,7 @@ unsafe extern "system" fn foreground_changed(
 unsafe fn follow_foreground(app: &mut App) {
     if let Some(class) = fullscreen_in_front(app) {
         if app.hidden_for.is_none() {
-            log("hidden_fullscreen", &format!("class={class}"));
+            log("hidden_fullscreen", &class);
         }
         app.hidden_for = Some(class);
         hide(app);
@@ -391,7 +473,7 @@ unsafe fn follow_foreground(app: &mut App) {
         }
     } else {
         if let Some(class) = app.hidden_for.take() {
-            log("back_from_fullscreen", &format!("class={class}"));
+            log("back_from_fullscreen", &class);
         }
         show(app);
     }
@@ -412,14 +494,33 @@ unsafe fn raise(app: &App) {
         );
     }
 }
-/// The input method that reported last belongs to the foreground app.
-unsafe fn tip_in_foreground(app: &App) -> bool {
+/// The thread keys typed now go to: the one owning the keyboard focus in the
+/// foreground window, which can be another thread or process than the window
+/// itself (Store apps under ApplicationFrameHost, WebView2, other
+/// cross-thread child windows); the foreground window's own thread when
+/// nothing in it has the focus. Zero when nothing is in front. The input
+/// method decides when to report with the same rule (candidate_ui.rs).
+unsafe fn keyboard_thread() -> u32 {
     let foreground = GetForegroundWindow();
-    !app.tip.is_null()
-        && !foreground.is_null()
-        && IsWindow(app.tip) != 0
-        && GetWindowThreadProcessId(app.tip, std::ptr::null_mut())
-            == GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+    if foreground.is_null() {
+        return 0;
+    }
+    let front = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+    let mut info: GUITHREADINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(front, &mut info) != 0 && !info.hwndFocus.is_null() {
+        GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut())
+    } else {
+        front
+    }
+}
+/// The input method that reported last is the one keys go to now.
+unsafe fn tip_in_foreground(app: &App) -> bool {
+    if app.tip.is_null() || IsWindow(app.tip) == 0 {
+        return false;
+    }
+    let tip = GetWindowThreadProcessId(app.tip, std::ptr::null_mut());
+    tip != 0 && tip == keyboard_thread()
 }
 
 /// Size for the monitor the corner is on, and keep her inside that monitor's
@@ -661,14 +762,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return Some(0);
             }
-            // The report comes from the app in front (input methods only
-            // report while their window is in the foreground), so its window
-            // is where the badge's toggle goes, also when the mascot started
-            // after that app was already focused.
+            // Only the input method that keys go to drives the badge, and
+            // its window is where the badge's toggle goes (also when the
+            // mascot started after that app was focused). Others in the app
+            // in front can still report: the frame's thread when keys go to
+            // a WebView2 or Store app inside it, or an older input method
+            // that reports by foreground window and has not been swapped.
             let sender = GetWindowThreadProcessId(tip, std::ptr::null_mut());
-            let front = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
-            if report.focus || (sender != 0 && sender == front) {
-                app.tip = tip;
+            if sender == 0 || sender != keyboard_thread() {
+                return Some(0);
+            }
+            app.tip = tip;
+            if report.english != (app.pet.mode == skin::InputMode::English) {
+                log(
+                    "mode_report",
+                    if report.english { "english" } else { "chinese" },
+                );
             }
             app.pet.set_mode(report.english);
             app.pet.set_activity(report.activity);
@@ -839,5 +948,54 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match result {
         Ok(Some(value)) => value,
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+    #[test]
+    fn only_real_full_screen_windows_hide_her() {
+        let monitor = r(1920, 0, 3840, 1080);
+        // Borderless full screen (browser F11, most players).
+        let full = r(1920, 0, 3840, 1080);
+        assert_eq!(
+            full_screen_look(full, full, monitor, false, false),
+            FullScreenLook::Covers
+        );
+        // A player that keeps the caption style pushes the title bar off
+        // the monitor: its client area covers it.
+        let window = r(1912, -31, 3848, 1088);
+        assert_eq!(
+            full_screen_look(window, monitor, monitor, true, false),
+            FullScreenLook::Covers
+        );
+        // Sized to fill a monitor without a taskbar (FancyZones, dragged
+        // edges): invisible borders make the window rect cover it, but the
+        // title bar is on screen.
+        let client = r(1920, 31, 3840, 1080);
+        assert_eq!(
+            full_screen_look(window, client, monitor, true, false),
+            FullScreenLook::Ordinary
+        );
+        // Maximized with an auto-hiding taskbar.
+        assert_eq!(
+            full_screen_look(window, client, monitor, true, true),
+            FullScreenLook::Ordinary
+        );
+        // A small borderless window, such as a splash screen.
+        let small = r(2000, 100, 2400, 400);
+        assert_eq!(
+            full_screen_look(small, small, monitor, false, false),
+            FullScreenLook::Other
+        );
     }
 }

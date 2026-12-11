@@ -197,6 +197,12 @@ impl CandidateUi {
     pub fn pet_deactivate(&mut self) {
         self.pet.deactivate();
     }
+    /// Keyboard focus moved to or within this thread: report if keys now go
+    /// here. Keys typed in English mode pass straight through and never
+    /// report, so without this the badge would not follow such a switch.
+    pub fn pet_follow_focus(&mut self) {
+        unsafe { link_follow_foreground(&mut self.pet.data) };
+    }
     /// Without a composition there is no fresh text extent: prefer the system
     /// caret of the focused window over a stale anchor from an earlier edit.
     pub fn anchor_to_caret(&mut self) {
@@ -495,13 +501,13 @@ impl MascotLink {
         };
         if english != self.data.english {
             self.data.english = english;
-            unsafe { link_send(&self.data, true, false, false) };
+            unsafe { link_report(&mut self.data, true) };
         }
     }
     fn set_activity(&mut self, activity: Activity, poke: bool) {
         if activity != self.data.activity || poke {
             self.data.activity = activity;
-            unsafe { link_send(&self.data, poke, false, false) };
+            unsafe { link_report(&mut self.data, poke) };
         }
     }
     fn activate(&mut self) {
@@ -573,13 +579,38 @@ unsafe fn link_send(data: &LinkData, poke: bool, focus: bool, gone: bool) {
         data.owner as isize,
     );
 }
-/// The foreground window belongs to this thread, so this Clay is the input
-/// method the user is typing with.
+/// A mode switch or keystroke on this thread: report it. Looks at the
+/// keyboard again first, because the foreground event can come before the
+/// focus reaches this thread (Store apps, WebView2) and would otherwise
+/// leave this thread silent until the next app switch.
+unsafe fn link_report(data: &mut LinkData, poke: bool) {
+    link_follow_foreground(data);
+    link_send(data, poke, false, false);
+}
+/// Keys typed now reach this thread, so this Clay is the input method the
+/// user is typing with. Usually this thread owns the foreground window; in
+/// Store apps (frame owned by ApplicationFrameHost), WebView2 and other
+/// windows hosting another thread's child, the keyboard focus sits in this
+/// thread's window inside someone else's foreground window.
 unsafe fn link_foreground_is_ours() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     let foreground = GetForegroundWindow();
-    !foreground.is_null()
-        && GetWindowThreadProcessId(foreground, std::ptr::null_mut()) == GetCurrentThreadId()
+    if foreground.is_null() {
+        return false;
+    }
+    // Keys go to the thread owning the focus window, which can differ from
+    // the foreground window's (WebView2, Store apps); the foreground thread
+    // only when nothing has the focus. desktop-mascot's keyboard_thread()
+    // uses the same rule, so only this thread's reports drive the badge.
+    let front = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+    let mut info: GUITHREADINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let keys = if GetGUIThreadInfo(front, &mut info) != 0 && !info.hwndFocus.is_null() {
+        GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut())
+    } else {
+        front
+    };
+    keys != 0 && keys == GetCurrentThreadId()
 }
 unsafe fn link_follow_foreground(data: &mut LinkData) {
     let ours = data.active && link_foreground_is_ours();

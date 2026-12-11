@@ -9,7 +9,8 @@
 //! main.rs owns the window. Pixels are premultiplied BGRA.
 use super::protocol::Activity;
 use super::skin::{
-    sprite_ready, wave_mix, Canvas, InputMode, Mood, Palette, TextRaster, DARK, LIGHT,
+    sprite_ready, wave_mix, Canvas, InputMode, Mood, Palette, TextRaster, CHIP_PX, DARK, HINT_PX,
+    LIGHT,
 };
 use image::{imageops::FilterType, RgbaImage};
 use std::time::{Duration, Instant};
@@ -25,8 +26,9 @@ const PLATE_H: f32 = 30.0;
 const BADGE: f32 = 22.0;
 const CLOSE: f32 = 16.0;
 const AVATAR: f32 = 44.0;
-const TEXT_PX: f32 = 12.0;
-const BADGE_PX: f32 = 12.0;
+// Same text sizes as the input method's candidate bar, so both read alike.
+const TEXT_PX: f32 = HINT_PX;
+const BADGE_PX: f32 = CHIP_PX;
 
 const HOP_SECONDS: f32 = 0.3;
 const DONE_SECONDS: f32 = 1.6;
@@ -593,7 +595,7 @@ impl Pet {
             ],
             self.p(px).round() as i32,
             if english { c.ink_soft } else { c.paper },
-            true,
+            false, // regular weight, like the candidate bar's 中/英 chip
             true,
         );
     }

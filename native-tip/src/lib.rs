@@ -1406,6 +1406,7 @@ impl ITfThreadMgrEventSink_Impl for ThreadEvents_Impl {
         if let Some(state) = self.state.upgrade() {
             if let Ok(mut s) = state.try_borrow_mut() {
                 s.shift_tracker.reset();
+                s.ui.pet_follow_focus();
             }
         }
         self.cancel_if_unfocused();
@@ -1924,6 +1925,9 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 s.recent = None;
             }
             release_composition(&self.state);
+        } else if let Ok(mut s) = self.state.try_borrow_mut() {
+            // Keystrokes now come to this thread.
+            s.ui.pet_follow_focus();
         }
         Ok(())
     }
