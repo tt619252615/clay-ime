@@ -19,6 +19,8 @@
 本阶段是独立浮窗，中文输入依赖系统已有中文输入法，**不是 Windows TSF 输入法**。
 
 ## 当前主线：真正的 TSF 输入法（实现中）
+
+> 下列清单是早期计划，没有逐项更新；各版本实际做了什么见 [CHANGELOG.md](CHANGELOG.md)，验证到哪一步见 [TESTING.md](TESTING.md)，未解决的问题见 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。
 - [x] 原生 DLL / COM 工厂构建与 basic QueryInterface probe。
 - [x] 真实简体拼音引擎：你好/中国/世界、多会话与全新目录部署。
 - [x] UAC 系统注册、当前用户启用、FORSESSION 实际激活与引擎 ready；随后恢复原会话输入法。
@@ -56,3 +58,12 @@
 - 实际双宿主出现 `luna_pinyin.userdb/LOCK` 跨进程争用。计划升级到单用户Rime broker，多应用共享session和词频，而非每进程独立词库或永久禁用学习。
 - 真实首键记录 `outputs/e2e-default-chinese-02.json` 显示调用前曾成功激活Clay，但保存时active profile已经是微软拼音，TSF key_down/eaten=0，故ASCII n不是Clay输入链成功的证明。测试宿主改为编辑区focus后激活，新增显式按钮和每次keytest前profile证据；不每键强制激活来掩盖问题。
 - 诊断新增PID/thread用于关联宿主；display attribute E_INVALIDARG新增仅结构信息，确认是否因空组合range，禁止记录正文。
+
+## 2026-12-11：陶陶更大、打字时有互动（0.3.3）
+
+用户要求：
+
+- 陶陶再大一点（大一点更好看）：桌面陶陶默认大一号，右键可选小 / 中 / 大；候选条上的陶陶也略大。
+- 用户输入时有互动动作：按键、退格、选词、上屏、切换中/英各有反应；同时不要太打扰，空闲小动作变少。
+- 中/英 徽标在所有应用里跟着变，全屏看视频时躲开，与候选条同字体（0.3.3 一并修复）。
+- 用户反馈“常用词记忆”没有效果，原因待查，见 KNOWN-ISSUES.md。

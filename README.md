@@ -48,6 +48,7 @@
 | [开发与发布](docs/DEVELOPMENT.md) | 架构、构建与校验、安装与升级、热更新、验证边界 |
 | [已知问题](docs/KNOWN-ISSUES.md) | 发布前必须解决的问题 |
 | [测试记录](docs/TESTING.md) | 已运行的检查与尚未覆盖的范围 |
+| [更新记录](docs/CHANGELOG.md) | 每个版本改了什么、怎么升级 |
 | [实施计划](docs/PLAN.md) · [TSF 设计](docs/TSF-PLAN.md) | 计划与设计 |
 
 ## 目录结构
