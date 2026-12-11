@@ -6,9 +6,9 @@
 mod gdi;
 #[path = "skin.rs"]
 mod skin;
-use crate::mascot_protocol::{self as protocol, Activity, Report};
+use crate::mascot_protocol::{self as protocol, Activity, Nudge, Report};
 use gdi::{dib, Gdi};
-use skin::{Hit, Mood, Preferences, Skin};
+use skin::{Hit, Mood, Preferences, Reaction, Skin};
 pub use skin::{InputMode, SelectionView};
 use std::{sync::OnceLock, time::Instant};
 use windows_sys::Win32::{
@@ -153,6 +153,11 @@ pub struct CandidateUi {
     hwnd: HWND,
     content: Box<Content>,
     pet: MascotLink,
+    /// The draft was just output into the document (not cancelled).
+    output: bool,
+    /// The draft as last shown, to tell what a change was. Not `skin.text`:
+    /// that may be a hint ("中文输入") rather than a draft.
+    draft: String,
 }
 impl CandidateUi {
     pub fn new() -> Self {
@@ -178,7 +183,13 @@ impl CandidateUi {
                 theme_checked: None,
             }),
             pet: MascotLink::new(),
+            output: false,
+            draft: String::new(),
         }
+    }
+    /// The draft was output into the document; the next `hide` celebrates.
+    pub fn note_output(&mut self) {
+        self.output = true;
     }
     pub fn set_input_mode(&mut self, mode: InputMode) {
         self.content.skin.input_mode = mode;
@@ -236,6 +247,8 @@ impl CandidateUi {
         skin.mode_hint = true;
         skin.mood = Mood::Peek;
         skin.since = Instant::now();
+        // 中/英 just switched: she glances at the chip.
+        skin.react(Reaction::Glance);
         skin.text = match mode {
             InputMode::Chinese => "中文输入",
             InputMode::English => "英文输入",
@@ -247,7 +260,7 @@ impl CandidateUi {
     }
     /// Short structural error hint, never an input field or document-text popup.
     pub fn flash_error(&mut self, title: &str, action: &str) {
-        self.pet.set_activity(Activity::Failed, false);
+        self.pet.set_activity(Activity::Failed, None);
         self.anchor_to_caret();
         let skin = &mut self.content.skin;
         skin.selection = None;
@@ -275,6 +288,13 @@ impl CandidateUi {
         self.content.anchor = Some((x, top, bottom.max(top)));
     }
     pub fn show(&mut self, text: &str, candidates: &[String], status: &str) {
+        // Only the kind of change goes to the mascots, never the text.
+        let reaction = skin::reaction_for(&self.draft, text);
+        if reaction.is_some() {
+            self.draft = text.to_owned();
+        }
+        // A draft on screen: nothing has been output since.
+        self.output = false;
         let skin = &mut self.content.skin;
         skin.selection = None;
         skin.error_hint = false;
@@ -291,7 +311,11 @@ impl CandidateUi {
             skin.mood = mood;
             skin.since = Instant::now();
         }
-        let typed = skin.text != text;
+        let nudge = reaction.map(|reaction| match reaction {
+            Reaction::Erase => Nudge::Erase,
+            Reaction::Pick => Nudge::Pick,
+            _ => Nudge::Key,
+        });
         // Translation errors end in "重试" (retry); a stop by Esc is not one.
         let failed = !status.starts_with("已停止")
             && ["重试", "失败", "未返回", "中断"]
@@ -305,9 +329,12 @@ impl CandidateUi {
             } else {
                 Activity::Typing
             },
-            typed,
+            nudge,
         );
         let skin = &mut self.content.skin;
+        if let Some(reaction) = reaction {
+            skin.react(reaction);
+        }
         if skin.candidates != candidates {
             // A new list starts on its highlighted entry instead of sliding to it.
             skin.highlight_position = skin.highlighted as f32;
@@ -339,7 +366,7 @@ impl CandidateUi {
         } else {
             Activity::Done
         };
-        self.pet.set_activity(activity, false);
+        self.pet.set_activity(activity, None);
         let skin = &mut self.content.skin;
         skin.candidates.clear();
         skin.status.clear();
@@ -348,7 +375,7 @@ impl CandidateUi {
     }
     /// Short non-activating completion badge; contains no input text.
     pub fn flash_success(&mut self, title: &str) {
-        self.pet.set_activity(Activity::Done, false);
+        self.pet.set_activity(Activity::Done, None);
         let skin = &mut self.content.skin;
         skin.selection = None;
         skin.error_hint = false;
@@ -422,12 +449,15 @@ impl CandidateUi {
         }
     }
     pub fn hide(&mut self) {
-        // The draft was committed or cancelled: back to idle with a little nod.
+        // The draft was output (a hop) or cancelled (just back to idle).
+        let output = std::mem::take(&mut self.output);
+        self.draft.clear();
         if matches!(
             self.pet.data.activity,
             Activity::Typing | Activity::Translating
         ) {
-            self.pet.set_activity(Activity::Idle, true);
+            self.pet
+                .set_activity(Activity::Idle, output.then_some(Nudge::Commit));
         }
         self.content.visible = false;
         self.content.pressed = None;
@@ -501,13 +531,14 @@ impl MascotLink {
         };
         if english != self.data.english {
             self.data.english = english;
-            unsafe { link_report(&mut self.data, true) };
+            // The mascot sees the mode change and glances at her badge.
+            unsafe { link_report(&mut self.data, None) };
         }
     }
-    fn set_activity(&mut self, activity: Activity, poke: bool) {
-        if activity != self.data.activity || poke {
+    fn set_activity(&mut self, activity: Activity, nudge: Option<Nudge>) {
+        if activity != self.data.activity || nudge.is_some() {
             self.data.activity = activity;
-            unsafe { link_report(&mut self.data, poke) };
+            unsafe { link_report(&mut self.data, nudge) };
         }
     }
     fn activate(&mut self) {
@@ -538,7 +569,7 @@ impl MascotLink {
     fn deactivate(&mut self) {
         let data = &mut *self.data;
         if data.active && data.foreground {
-            unsafe { link_send(data, false, false, true) };
+            unsafe { link_send(data, None, false, true) };
         }
         data.active = false;
         data.foreground = false;
@@ -556,7 +587,7 @@ impl Drop for MascotLink {
         self.deactivate();
     }
 }
-unsafe fn link_send(data: &LinkData, poke: bool, focus: bool, gone: bool) {
+unsafe fn link_send(data: &LinkData, nudge: Option<Nudge>, focus: bool, gone: bool) {
     if !data.enabled || !data.active || !(data.foreground || gone) {
         return;
     }
@@ -565,10 +596,20 @@ unsafe fn link_send(data: &LinkData, poke: bool, focus: bool, gone: bool) {
     if mascot.is_null() {
         return;
     }
+    // The kind goes first, in its own message, so an older mascot that
+    // does not know it still gets the report.
+    if let Some(kind) = nudge.filter(|kind| *kind != Nudge::Key) {
+        PostMessageW(
+            mascot,
+            protocol::WM_CLAY_MASCOT_NUDGE,
+            kind.encode(),
+            data.owner as isize,
+        );
+    }
     let report = Report {
         english: data.english,
         activity: data.activity,
-        poke,
+        poke: nudge.is_some(),
         focus,
         gone,
     };
@@ -583,9 +624,9 @@ unsafe fn link_send(data: &LinkData, poke: bool, focus: bool, gone: bool) {
 /// keyboard again first, because the foreground event can come before the
 /// focus reaches this thread (Store apps, WebView2) and would otherwise
 /// leave this thread silent until the next app switch.
-unsafe fn link_report(data: &mut LinkData, poke: bool) {
+unsafe fn link_report(data: &mut LinkData, nudge: Option<Nudge>) {
     link_follow_foreground(data);
-    link_send(data, poke, false, false);
+    link_send(data, nudge, false, false);
 }
 /// Keys typed now reach this thread, so this Clay is the input method the
 /// user is typing with. Usually this thread owns the foreground window; in
@@ -616,7 +657,7 @@ unsafe fn link_follow_foreground(data: &mut LinkData) {
     let ours = data.active && link_foreground_is_ours();
     if ours && !data.foreground {
         data.foreground = true;
-        link_send(data, false, true, false);
+        link_send(data, None, true, false);
     } else if !ours {
         data.foreground = false;
     }

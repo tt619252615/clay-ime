@@ -22,7 +22,7 @@ mod skin;
 
 use gdi::{dib, Gdi};
 use pet::{Pet, PetHit};
-use protocol::Report;
+use protocol::{Nudge, Report};
 use std::{cell::Cell, sync::OnceLock, time::Instant};
 use windows_sys::Win32::{
     Foundation::*,
@@ -46,6 +46,10 @@ const MENU_COLLAPSE: usize = 1;
 const MENU_QUIET: usize = 2;
 const MENU_EXIT: usize = 3;
 const MENU_FULLSCREEN: usize = 4;
+/// 大小: her size on top of the monitor's scaling, in percent. The first is
+/// the original size; the default is one step larger.
+const SIZES: [(usize, u32, &str); 3] = [(5, 100, "小"), (6, 125, "中"), (7, 150, "大")];
+const DEFAULT_SIZE: u32 = 125;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 fn wide(value: &str) -> Vec<u16> {
@@ -190,6 +194,11 @@ struct App {
     tip: HWND,
     /// 全屏时也显示: stay up even over full-screen apps.
     over_fullscreen: bool,
+    /// 大小 menu: percent of the monitor-scaled size.
+    size_percent: u32,
+    /// Kind of the next report's poke (WM_CLAY_MASCOT_NUDGE): kind, sender
+    /// window, when.
+    nudge: Option<(Nudge, isize, Instant)>,
     /// The full-screen app she is hiding from (class, how it was recognized).
     hidden_for: Option<String>,
 }
@@ -246,6 +255,10 @@ fn main() {
             painted: None,
             tip: std::ptr::null_mut(),
             over_fullscreen: read_value("OverFullScreen").is_some_and(|v| v != 0),
+            size_percent: read_value("Size")
+                .filter(|v| SIZES.iter().any(|(_, percent, _)| percent == v))
+                .unwrap_or(DEFAULT_SIZE),
+            nudge: None,
             hidden_for: None,
         }));
         APP.with(|cell| cell.set(app));
@@ -299,12 +312,9 @@ unsafe fn create_window(app: &mut App) -> HWND {
     );
     if !app.hwnd.is_null() {
         // Input methods inside sandboxed (low integrity) apps report too.
-        ChangeWindowMessageFilterEx(
-            app.hwnd,
-            protocol::WM_CLAY_MASCOT,
-            MSGFLT_ALLOW,
-            std::ptr::null_mut(),
-        );
+        for message in [protocol::WM_CLAY_MASCOT, protocol::WM_CLAY_MASCOT_NUDGE] {
+            ChangeWindowMessageFilterEx(app.hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
     }
     app.hwnd
 }
@@ -553,7 +563,7 @@ unsafe fn place(app: &mut App) {
     if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
         dx = 96;
     }
-    app.pet.scale = (dx as f32 / 96.0).clamp(0.75, 4.0);
+    app.pet.scale = (dx as f32 / 96.0 * app.size_percent as f32 / 100.0).clamp(0.75, 4.0);
     let (width, height) = app.pet.size();
     app.size = SIZE {
         cx: width,
@@ -688,6 +698,26 @@ unsafe fn menu(app: &mut App) {
         MENU_FULLSCREEN,
         fullscreen_text.as_ptr(),
     );
+    let sizes = CreatePopupMenu();
+    if !sizes.is_null() {
+        for (command, percent, label) in SIZES {
+            let text = wide(label);
+            AppendMenuW(
+                sizes,
+                MF_STRING
+                    | if percent == app.size_percent {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                command,
+                text.as_ptr(),
+            );
+        }
+        let size_text = wide("大小");
+        // The menu owns the submenu from here: DestroyMenu frees both.
+        AppendMenuW(menu, MF_POPUP, sizes as usize, size_text.as_ptr());
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
     let mut cursor = POINT { x: 0, y: 0 };
@@ -726,7 +756,15 @@ unsafe fn menu(app: &mut App) {
         MENU_EXIT => {
             DestroyWindow(app.hwnd);
         }
-        _ => (),
+        command => {
+            if let Some((_, percent, _)) = SIZES.iter().find(|(id, _, _)| *id == command) {
+                app.size_percent = *percent;
+                write_value("Size", *percent);
+                // Grows up and left from where she sits.
+                place(app);
+                paint(app, true);
+            }
+        }
     }
 }
 fn cursor_point(lp: LPARAM) -> (i32, i32) {
@@ -750,7 +788,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
     let app = &mut *pointer;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+        protocol::WM_CLAY_MASCOT_NUDGE => {
+            // Posted right before the report it describes, by the same input method.
+            app.nudge = Nudge::decode(wp).map(|kind| (kind, lp, Instant::now()));
+            Some(0)
+        }
         protocol::WM_CLAY_MASCOT => {
+            // The kind of this report's poke, if it came along with it.
+            let kind = app
+                .nudge
+                .take()
+                .filter(|(_, sender, at)| *sender == lp && at.elapsed().as_millis() < 500)
+                .map(|(kind, _, _)| kind)
+                .unwrap_or_default();
             let Some(report) = Report::decode(wp) else {
                 return Some(0);
             };
@@ -782,7 +832,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             app.pet.set_mode(report.english);
             app.pet.set_activity(report.activity);
             if report.poke {
-                app.pet.poke();
+                app.pet.nudge(kind);
             }
             if app.visible {
                 paint(app, false);
@@ -899,8 +949,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             match press.hit {
                 PetHit::Badge if tip_in_foreground(app) => {
+                    // The mode report that follows makes her glance at the badge.
                     PostMessageW(app.tip, protocol::WM_CLAY_UI, protocol::UI_TOGGLE_MODE, 0);
-                    app.pet.poke();
                 }
                 // The app in front does not use this input method.
                 PetHit::Badge => app.pet.greet(),

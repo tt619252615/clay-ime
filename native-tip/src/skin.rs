@@ -83,10 +83,12 @@ const CELL_GAP: f32 = 2.0;
 const LABEL_GAP: f32 = 4.0;
 const MAX_CAND_TEXT: f32 = 300.0;
 const ARROWS_W: f32 = 34.0;
-const SPRITE_W: f32 = 64.0;
-const SPRITE_W_COMPACT: f32 = 58.0;
+const SPRITE_W: f32 = 72.0;
+const SPRITE_W_COMPACT: f32 = 66.0;
 const SPRITE_ASPECT: f32 = 0.9; // tallest frame h/w, used to reserve space
 const SPRITE_REST: f32 = 0.17; // part of the sprite height resting on the card
+/// Transparent room above her head for hops and sparkles (animations only).
+const HOP_ROOM: f32 = 12.0;
 const MIN_CARD_W: f32 = 236.0;
 const MIN_COMPACT_W: f32 = 210.0;
 const MAX_CARD_W: f32 = 760.0;
@@ -188,6 +190,212 @@ fn blend_pixel(a: &image::Rgba<u8>, b: &image::Rgba<u8>, mix: f32) -> ([u8; 3], 
         }
     }
     (color, alpha)
+}
+
+// ----------------------------------------------------------------- motion
+/// Something the user just did, as Taotao reacts to it. Never carries text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reaction {
+    /// A character joined the draft: she bobs along, leaning left and right
+    /// in turn as if typing with both hands.
+    Key,
+    /// Backspace: she leans back and blinks.
+    Erase,
+    /// A candidate was picked: a small happy hop and a sparkle.
+    Pick,
+    /// The draft was output: a bigger hop and a few sparkles. Desktop Taotao
+    /// only: the candidate strip is already gone by then.
+    #[allow(dead_code)]
+    Commit,
+    /// 中/英 switched: she glances toward the mode badge.
+    Glance,
+}
+/// How long one reaction can still move her, in seconds.
+const MOTION_SECONDS: f32 = 1.2;
+const PICK_HOP: f32 = 0.36;
+const COMMIT_HOP: f32 = 0.46;
+const SPARKLE_SECONDS: f32 = 0.75;
+/// One sparkle, in DIPs relative to the anchor the caller chooses (her head).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sparkle {
+    pub dx: f32,
+    pub dy: f32,
+    pub radius: f32,
+    pub alpha: f32,
+}
+/// Recent reactions, each a short impulse response. Her pose is their sum, a
+/// pure function of time: a key typed mid-bounce adds to the motion instead
+/// of restarting it, so fast typing flows instead of snapping her back down.
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    kicks: Vec<(Instant, Reaction, f32)>,
+    side: f32,
+}
+/// Damped oscillation that starts at rest: no jump when it is added.
+fn ring(t: f32, hz: f32, decay: f32) -> f32 {
+    (t * std::f32::consts::TAU * hz).sin() * (-t / decay).exp()
+}
+/// One smooth bump of length `seconds`.
+fn pulse(t: f32, seconds: f32) -> f32 {
+    if (0.0..seconds).contains(&t) {
+        (t / seconds * std::f32::consts::PI).sin().powi(2)
+    } else {
+        0.0
+    }
+}
+/// Ballistic hop height (0..1) of length `seconds`.
+fn hop_arc(t: f32, seconds: f32) -> f32 {
+    if (0.0..seconds).contains(&t) {
+        (t / seconds * std::f32::consts::PI).sin()
+    } else {
+        0.0
+    }
+}
+/// Vertical scale through a hop: stretched while moving fast, squashed on
+/// landing, settling back to 1.
+fn hop_squash(t: f32, seconds: f32, amount: f32) -> f32 {
+    if t < 0.0 {
+        1.0
+    } else if t < seconds {
+        1.0 + amount * 0.6 * (t / seconds * std::f32::consts::PI).cos().abs()
+    } else {
+        1.0 - amount * pulse(t - seconds, 0.2)
+    }
+}
+impl Motion {
+    pub fn kick(&mut self, reaction: Reaction) {
+        self.kick_at(reaction, Instant::now());
+    }
+    fn kick_at(&mut self, reaction: Reaction, at: Instant) {
+        self.kicks
+            .retain(|(t, _, _)| at.saturating_duration_since(*t).as_secs_f32() < MOTION_SECONDS);
+        if self.kicks.len() >= 16 {
+            self.kicks.remove(0);
+        }
+        if reaction == Reaction::Key {
+            self.side = if self.side > 0.0 { -1.0 } else { 1.0 };
+        }
+        self.kicks.push((at, reaction, self.side));
+    }
+    fn live(&self) -> impl Iterator<Item = (f32, Reaction, f32)> + '_ {
+        self.kicks
+            .iter()
+            .map(|(at, reaction, side)| (at.elapsed().as_secs_f32(), *reaction, *side))
+            .filter(|(t, _, _)| *t < MOTION_SECONDS)
+    }
+    /// Still moving: render at full frame rate. (The strip renders every
+    /// frame while animations are on; desktop Taotao asks.)
+    #[allow(dead_code)]
+    pub fn moving(&self) -> bool {
+        self.live().next().is_some()
+    }
+    /// Upward offset in DIPs (negative: a dip).
+    pub fn lift(&self) -> f32 {
+        self.live()
+            .map(|(t, reaction, _)| match reaction {
+                Reaction::Key => -2.4 * ring(t, 5.0, 0.11),
+                Reaction::Erase => 1.2 * ring(t, 4.0, 0.12),
+                Reaction::Pick => 6.0 * hop_arc(t, PICK_HOP),
+                Reaction::Commit => 9.0 * hop_arc(t, COMMIT_HOP),
+                Reaction::Glance => 0.0,
+            })
+            .sum::<f32>()
+            .clamp(-3.5, 14.0)
+    }
+    /// Lean as a shear: how far her top moves per unit of height (positive:
+    /// to the right).
+    pub fn lean(&self) -> f32 {
+        self.live()
+            .map(|(t, reaction, side)| match reaction {
+                Reaction::Key => 0.035 * side * ring(t, 3.2, 0.16),
+                Reaction::Erase => 0.07 * pulse(t, 0.5),
+                Reaction::Glance => -0.08 * pulse(t, 0.9),
+                Reaction::Pick | Reaction::Commit => 0.0,
+            })
+            .sum::<f32>()
+            .clamp(-0.12, 0.12)
+    }
+    /// Vertical scale (squash and stretch).
+    pub fn squash(&self) -> f32 {
+        self.live()
+            .map(|(t, reaction, _)| match reaction {
+                Reaction::Pick => hop_squash(t, PICK_HOP, 0.06) - 1.0,
+                Reaction::Commit => hop_squash(t, COMMIT_HOP, 0.08) - 1.0,
+                Reaction::Key => -0.012 * ring(t, 5.0, 0.11),
+                _ => 0.0,
+            })
+            .sum::<f32>()
+            .clamp(-0.1, 0.1)
+            + 1.0
+    }
+    /// She winces (closed eyes) right after a Backspace.
+    pub fn wincing(&self) -> bool {
+        self.live()
+            .any(|(t, reaction, _)| reaction == Reaction::Erase && t < 0.18)
+    }
+    /// Progress (0..1) of the latest glance, for desktop Taotao's badge ring.
+    #[allow(dead_code)]
+    pub fn glance(&self) -> Option<f32> {
+        self.live()
+            .filter(|(t, reaction, _)| *reaction == Reaction::Glance && *t < 0.6)
+            .map(|(t, _, _)| t / 0.6)
+            .reduce(f32::min)
+    }
+    /// Sparkles popping out near her head: rise, twinkle, fade.
+    pub fn sparkles(&self) -> Vec<Sparkle> {
+        const SPOTS: [(f32, f32, f32); 3] =
+            [(-11.0, -3.0, 6.5), (9.0, -17.0, 5.0), (-23.0, 11.0, 4.2)];
+        let mut out = Vec::new();
+        for (t, reaction, _) in self.live() {
+            let count = match reaction {
+                Reaction::Pick => 1,
+                Reaction::Commit => 3,
+                _ => 0,
+            };
+            for (index, (dx, dy, radius)) in SPOTS.iter().take(count).enumerate() {
+                let t = t - index as f32 * 0.07;
+                if !(0.0..SPARKLE_SECONDS).contains(&t) {
+                    continue;
+                }
+                let k = t / SPARKLE_SECONDS;
+                let pop = (t / 0.12).min(1.0);
+                out.push(Sparkle {
+                    dx: *dx,
+                    dy: dy - 7.0 * k,
+                    radius: radius * pop * (1.0 - 0.35 * k),
+                    alpha: (1.0 - k * k).max(0.0),
+                });
+            }
+        }
+        out
+    }
+}
+
+/// What one update of the draft (`before` → `after`) was, judged only by the
+/// kind of characters: pinyin letters turning into Chinese is a pick, fewer
+/// characters is a Backspace, anything else a keystroke. Rime's syllable
+/// delimiters (space, apostrophe) do not count, since it re-spaces pinyin.
+pub fn reaction_for(before: &str, after: &str) -> Option<Reaction> {
+    if before == after {
+        return None;
+    }
+    // The schema shows lv/nv as lü/nü (preedit_format): ü is a pinyin letter.
+    fn pinyin(c: &char) -> bool {
+        c.is_ascii_alphabetic() || matches!(c, 'ü' | 'Ü')
+    }
+    let count = |text: &str, keep: fn(&char) -> bool| text.chars().filter(keep).count();
+    let letters = |text: &str| count(text, pinyin);
+    let chinese = |text: &str| count(text, |c| !c.is_ascii() && !pinyin(c));
+    let meaningful = |text: &str| count(text, |c| *c != ' ' && *c != '\'');
+    Some(
+        if chinese(after) > chinese(before) && letters(after) < letters(before) {
+            Reaction::Pick
+        } else if meaningful(after) < meaningful(before) {
+            Reaction::Erase
+        } else {
+            Reaction::Key
+        },
+    )
 }
 
 // ---------------------------------------------------------------- sprites
@@ -377,30 +585,124 @@ impl Canvas {
             }
         }
     }
-    fn sprite(&mut self, image: &RgbaImage, left: i32, top: i32, alpha: f32) {
-        for (x, y, p) in image.enumerate_pixels() {
-            self.over(
-                left + x as i32,
-                top + y as i32,
-                [p[0], p[1], p[2]],
-                p[3] as f32 / 255.0 * alpha,
-            );
+    /// A character frame standing on `bottom`: optionally cross-faded into
+    /// `other` (waving), stretched vertically by `scale_y`, leaning by `shear`
+    /// (her top moves `shear` × height to the right; her base stays put, so
+    /// she rocks rather than slides) and mirrored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn figure(
+        &mut self,
+        image: &RgbaImage,
+        other: Option<(&RgbaImage, f32)>,
+        left: f32,
+        bottom: f32,
+        scale_y: f32,
+        shear: f32,
+        mirror: bool,
+        alpha: f32,
+    ) {
+        let (width, height) = (image.width() as i32, image.height() as i32);
+        let scale_y = scale_y.max(0.05);
+        let dest_h = (height as f32 * scale_y).round().max(1.0) as i32;
+        let bottom = bottom.round() as i32;
+        // Premultiplied sample of the (cross-faded) frame.
+        let sample = |sx: i32, sy: u32| -> [f32; 4] {
+            if sx < 0 || sx >= width {
+                return [0.0; 4];
+            }
+            let sx = if mirror { width - 1 - sx } else { sx } as u32;
+            let a = image.get_pixel(sx, sy);
+            let (color, coverage) = match other {
+                Some((b, mix)) if sx < b.width() && sy < b.height() => {
+                    blend_pixel(a, b.get_pixel(sx, sy), mix)
+                }
+                _ => ([a[0], a[1], a[2]], a[3] as f32 / 255.0),
+            };
+            [
+                color[0] as f32 * coverage,
+                color[1] as f32 * coverage,
+                color[2] as f32 * coverage,
+                coverage,
+            ]
+        };
+        for dy in 0..dest_h {
+            let sy = (((dy as f32 + 0.5) / scale_y) as u32).min(height as u32 - 1);
+            let y = bottom - dest_h + dy;
+            if y < 0 || y >= self.height {
+                continue;
+            }
+            // Rows higher up move further; sub-pixel offsets are interpolated
+            // so leaning edges stay smooth.
+            let offset = shear * (dest_h - 1 - dy) as f32;
+            let whole = offset.floor();
+            let frac = offset - whole;
+            let shift = whole as i32;
+            let start = left.round() as i32 + shift;
+            for x in -1..width {
+                let a = sample(x, sy);
+                let b = sample(x + 1, sy);
+                // Destination pixel start+x+1 takes `frac` of source x and the rest of x+1.
+                let p: [f32; 4] = std::array::from_fn(|k| a[k] * frac + b[k] * (1.0 - frac));
+                if p[3] <= 0.0 {
+                    continue;
+                }
+                let color = [0, 1, 2].map(|k| (p[k] / p[3]).round().clamp(0.0, 255.0) as u8);
+                self.over(start + x + 1, y, color, p[3] * alpha);
+            }
         }
     }
+    /// A circle outline of stroke `width` (desktop Taotao's badge).
+    #[allow(dead_code)]
+    pub fn ring(&mut self, cx: f32, cy: f32, radius: f32, width: f32, color: [u8; 3], alpha: f32) {
+        let outer = radius + width;
+        for y in (cy - outer).floor() as i32..=(cy + outer).ceil() as i32 {
+            for x in (cx - outer).floor() as i32..=(cx + outer).ceil() as i32 {
+                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                let coverage = (width * 0.5 - (d - radius).abs() + 0.5).clamp(0.0, 1.0);
+                self.over(x, y, color, alpha * coverage);
+            }
+        }
+    }
+    /// A four-pointed sparkle centred on `cx`, `cy`, with a thin `halo` so
+    /// it stays visible over her hair.
     #[allow(clippy::too_many_arguments)]
-    fn sprite_mix(
+    pub fn sparkle(
         &mut self,
-        a: &RgbaImage,
-        b: &RgbaImage,
-        left: i32,
-        top: i32,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: [u8; 3],
+        halo: [u8; 3],
         alpha: f32,
-        mix: f32,
     ) {
-        for y in 0..a.height().min(b.height()) {
-            for x in 0..a.width().min(b.width()) {
-                let (color, coverage) = blend_pixel(a.get_pixel(x, y), b.get_pixel(x, y), mix);
-                self.over(left + x as i32, top + y as i32, color, coverage * alpha);
+        if radius <= 0.3 || alpha <= 0.0 {
+            return;
+        }
+        self.star(cx, cy, radius + 1.3, halo, alpha * 0.85);
+        self.star(cx, cy, radius, color, alpha);
+    }
+    /// Filled four-pointed star: |x|^p + |y|^p <= r^p, p < 1 pinches the sides.
+    fn star(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 3], alpha: f32) {
+        const P: f32 = 0.62;
+        let limit = radius.powf(P);
+        let inside = |x: f32, y: f32| (x - cx).abs().powf(P) + (y - cy).abs().powf(P) <= limit;
+        for y in (cy - radius).floor() as i32..=(cy + radius).ceil() as i32 {
+            for x in (cx - radius).floor() as i32..=(cx + radius).ceil() as i32 {
+                // 4×4 supersampling: the points are thinner than a pixel.
+                let mut hits = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        if inside(
+                            x as f32 + (sx as f32 + 0.5) / 4.0,
+                            y as f32 + (sy as f32 + 0.5) / 4.0,
+                        ) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.over(x, y, color, alpha * hits as f32 / 16.0);
+                }
             }
         }
     }
@@ -619,6 +921,8 @@ pub struct Skin {
     /// Pointer hover; only interactive targets are kept.
     pub hovered: Option<Hit>,
     pub selection: Option<SelectionView>,
+    /// Her reactions to typing (see `react`).
+    pub motion: Motion,
     revision: u64,
     geom: Geometry,
     sprites: Vec<(Mood, u32, RgbaImage)>,
@@ -648,11 +952,18 @@ impl Skin {
             direct_commit: false,
             hovered: None,
             selection: None,
+            motion: Motion::default(),
             revision: 0,
             geom: Geometry::default(),
             sprites: vec![],
             layer_a: None,
             layer_b: None,
+        }
+    }
+    /// React to what the user just did (no-op with animations off).
+    pub fn react(&mut self, reaction: Reaction) {
+        if self.prefs.animations && self.prefs.mascot {
+            self.motion.kick(reaction);
         }
     }
     pub fn compact(&self) -> bool {
@@ -828,7 +1139,8 @@ impl Skin {
         let mascot = self.prefs.mascot;
         let sprite_w = p(if compact { SPRITE_W_COMPACT } else { SPRITE_W }).round();
         let top_space = if mascot {
-            (sprite_w * SPRITE_ASPECT * (1.0 - SPRITE_REST) + p(4.0)).ceil()
+            let room = if self.prefs.animations { HOP_ROOM } else { 0.0 };
+            (sprite_w * SPRITE_ASPECT * (1.0 - SPRITE_REST) + p(4.0 + room)).ceil()
         } else {
             p(6.0).ceil()
         };
@@ -1494,8 +1806,7 @@ impl Skin {
             let width = self.geom.sprite_w;
             let frame_mood = if self.mood == Mood::Peek
                 && self.prefs.animations
-                && (elapsed % 4.2) > 3.80
-                && (elapsed % 4.2) < 3.94
+                && (((elapsed % 4.2) > 3.80 && (elapsed % 4.2) < 3.94) || self.motion.wincing())
             {
                 Mood::Blink
             } else {
@@ -1519,9 +1830,11 @@ impl Skin {
                     0.0
                 };
                 let [_, card_top, card_right, _] = self.geom.card;
-                let left = (card_right - image.width() as f32 - p(10.0)).round() as i32;
-                let bottom = card_top + image.height() as f32 * SPRITE_REST;
-                let y = (bottom - image.height() as f32 + bob).max(0.0).round() as i32;
+                let left = (card_right - image.width() as f32 - p(10.0)).round();
+                let rest = card_top + image.height() as f32 * SPRITE_REST;
+                // Never above the window: her head would be cut off.
+                let bottom = (rest + bob - p(self.motion.lift()))
+                    .max(image.height() as f32 * self.motion.squash());
                 let wave = has_wave.then(|| {
                     &self
                         .sprites
@@ -1530,9 +1843,28 @@ impl Skin {
                         .unwrap()
                         .2
                 });
-                match wave {
-                    Some(wave) => canvas.sprite_mix(image, wave, left, y, 1.0, wave_mix(elapsed)),
-                    None => canvas.sprite(image, left, y, 1.0),
+                canvas.figure(
+                    image,
+                    wave.map(|wave| (wave, wave_mix(elapsed))),
+                    left,
+                    bottom,
+                    self.motion.squash(),
+                    self.motion.lean(),
+                    false,
+                    1.0,
+                );
+                // Sparkles by her head, on the side facing the candidates.
+                let head_x = left + image.width() as f32 * 0.22;
+                let head_y = bottom - image.height() as f32 * 0.78;
+                for sparkle in self.motion.sparkles() {
+                    canvas.sparkle(
+                        head_x + p(sparkle.dx),
+                        head_y + p(sparkle.dy),
+                        p(sparkle.radius),
+                        c.accent,
+                        c.paper,
+                        sparkle.alpha,
+                    );
                 }
             }
         }
@@ -1848,7 +2180,15 @@ mod tests {
     fn mascot_peeks_less_than_the_old_96_dip_header() {
         let mut skin = preview_skin("candidate", 1.0);
         skin.layout(&mut Mono, 1920);
-        assert!(skin.card_top() <= 52, "{}", skin.card_top());
+        assert!(skin.card_top() <= 58, "{}", skin.card_top());
+        // Transparent room to hop into, only when she can hop.
+        skin.prefs.animations = true;
+        skin.layout(&mut Mono, 1920);
+        assert!(
+            skin.card_top() <= 58 + HOP_ROOM as i32,
+            "{}",
+            skin.card_top()
+        );
         skin.prefs.mascot = false;
         skin.layout(&mut Mono, 1920);
         assert!(skin.card_top() <= 8);
@@ -1899,5 +2239,75 @@ mod tests {
             sprite(Mood::Success).dimensions(),
             sprite(Mood::SuccessWave).dimensions()
         );
+    }
+
+    #[test]
+    fn a_key_typed_mid_bounce_adds_to_the_motion_without_a_jump() {
+        let now = Instant::now();
+        let mut motion = Motion::default();
+        motion.kick_at(Reaction::Key, now - std::time::Duration::from_millis(40));
+        let before = (motion.lift(), motion.lean());
+        motion.kick_at(Reaction::Key, Instant::now());
+        let after = (motion.lift(), motion.lean());
+        assert!((before.0 - after.0).abs() < 0.2, "{before:?} {after:?}");
+        assert!((before.1 - after.1).abs() < 0.01, "{before:?} {after:?}");
+        // Consecutive keys lean to alternate sides.
+        assert_eq!(motion.kicks[0].2, -motion.kicks[1].2);
+    }
+    #[test]
+    fn a_pick_hops_up_and_settles_back() {
+        let mut motion = Motion::default();
+        motion.kick_at(
+            Reaction::Pick,
+            Instant::now() - std::time::Duration::from_millis(180),
+        );
+        assert!(motion.lift() > 4.0, "{}", motion.lift());
+        assert!(motion.moving());
+        let mut motion = Motion::default();
+        motion.kick_at(
+            Reaction::Commit,
+            Instant::now() - std::time::Duration::from_secs(2),
+        );
+        assert_eq!(motion.lift(), 0.0);
+        assert_eq!(motion.squash(), 1.0);
+        assert!(!motion.moving());
+        assert!(motion.sparkles().is_empty());
+    }
+    #[test]
+    fn leaning_moves_her_top_but_not_her_base() {
+        let image = RgbaImage::from_pixel(4, 10, image::Rgba([200, 100, 50, 255]));
+        let mut canvas = Canvas::new(40, 30);
+        canvas.figure(&image, None, 10.0, 20.0, 1.0, 0.3, false, 1.0);
+        let first_lit = |y: i32| {
+            (0..canvas.width)
+                .find(|x| canvas.pixels[((y * canvas.width + x) * 4 + 3) as usize] > 200)
+        };
+        assert_eq!(first_lit(19), Some(10), "base stays");
+        assert_eq!(first_lit(10), Some(13), "top leans right by 0.3 per row");
+    }
+    #[test]
+    fn draft_changes_are_classified_without_reading_the_words() {
+        use Reaction::*;
+        for (before, after, expected) in [
+            ("ni", "ni h", Some(Key)),
+            ("", "n", Some(Key)),
+            ("ni hao", "你好", Some(Pick)),
+            ("我明天kai hui", "我明天开会", Some(Pick)),
+            ("ni hao shi jie", "你好shi jie", Some(Pick)),
+            ("我明天kai", "我明天ka", Some(Erase)),
+            ("你好", "你", Some(Erase)),
+            // Rime re-spacing syllables is not a deletion.
+            ("xi an", "xiang", Some(Key)),
+            ("我明天", "我明天，", Some(Key)),
+            ("我明天用", "我明天用P", Some(Key)),
+            ("ni hao", "ni hao", None),
+            // ü is pinyin, not Chinese (lv shows as lü).
+            ("l", "lü", Some(Key)),
+            ("lü", "绿", Some(Pick)),
+            ("nü ren", "女ren", Some(Pick)),
+            ("lü", "l", Some(Erase)),
+        ] {
+            assert_eq!(reaction_for(before, after), expected, "{before} -> {after}");
+        }
     }
 }
