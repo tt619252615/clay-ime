@@ -12,7 +12,7 @@ The root `Cargo.toml` / `src/` is the **archived floating-panel experiment** (`c
 
 You need Windows x64, the Rust MSVC toolchain, and Visual C++ Build Tools / Windows SDK. The crates use the `windows` crate, `std::os::windows` and Win32 APIs, so they do not build on Linux. `vendor/rime/dist/lib/rime.dll` is not in git: download it at the exact version and hash listed in `vendor/SOURCES.md`. If a project-local toolchain exists in `.tools/`, the build scripts use it and leave the system PATH alone.
 
-**There is no Cargo workspace.** Each crate has its own `Cargo.lock`, so always pass `--manifest-path` and `--locked`:
+**There is no Cargo workspace.** Each crate has its own `Cargo.lock`, so always pass `--manifest-path` and `--locked`. Crates still share code through path dependencies (`native-tip` → `rime-client`, `translation-client`; `rime-host` → `rime-client`, `rime-engine`): a change to `rime-client` needs `native-tip` and `rime-host` tested too.
 
 ```powershell
 cargo test  --manifest-path native-tip/Cargo.toml --locked
@@ -40,9 +40,9 @@ These scripts write to HKCU/TSF registration, may request UAC, and change the in
 | Script | When to use it |
 | --- | --- |
 | `install-native.ps1 -Version X [-RequestElevation] [-Status] [-Uninstall]` | First install, status, or uninstall. Refuses compatible (TIP-only) packages. |
-| `upgrade-native.ps1 -ExpectedOldVersion A -NewVersion B [-Rollback <backup.json>]` | Full upgrade when the broker, its protocol or the dictionary changed. Apps must be reopened. |
+| `upgrade-native.ps1 -ExpectedOldVersion A -NewVersion B [-Rollback <backup.json>]` | Full upgrade when the broker, its protocol or the dictionary changed. Close the apps that use Clay first (the old broker must have no sessions), reopen them afterwards. |
 | `switch-compatible-tip.ps1 -ExpectedOldVersion A -NewVersion B` | Switches the TIP DLL pointer and keeps the running broker. Newly started apps get the new DLL. |
-| `hot-update-native.ps1 -NewVersion B` | Running apps swap DLLs in place within about 1 s, once idle. Needs a `-CompatibleBrokerVersion` package. |
+| `hot-update-native.ps1 -NewVersion B` | Running apps swap DLLs in place within about 1 s, once idle. Needs a `-CompatibleBrokerVersion` package. The first run registers `clay_tip_loader.dll` instead of `clay_tip.dll`, so apps already open need one restart; from then on `upgrade-native.ps1` and `switch-compatible-tip.ps1` refuse at registrar's pointer check (they expect `clay_tip.dll` to be registered). |
 | `mascot-native.ps1 -Version X` / `-Remove` | Starts or stops the desktop mascot and its sign-in autostart (no admin needed). |
 
 Rollback snapshots go to `outputs/install-backups/`. The compatible-TIP and hot-update paths only work when the broker protocol and dictionary have not changed.
@@ -51,6 +51,7 @@ Rollback snapshots go to `outputs/install-backups/`. The compatible-TIP and hot-
 
 ```text
 target app process
+  clay_tip.dll registered directly after install/upgrade, or, once hot-update-native.ps1 has run:
   clay_tip_loader.dll  (tip-loader: the registered COM server)
     └─ loads clay_tip.dll named by HKCU\Software\ClayIME\HotTip (Dll, Generation)
          native-tip: TSF/COM, key events, composition, draft state, candidate window
@@ -64,12 +65,12 @@ clay-rime-setup.exe (rime-engine bin): predeploys the dictionary;  clay-rime-con
 Invariants that span crates (KNOWN-ISSUES.md explains why they exist):
 
 - **Only `rime-host` loads librime** and opens the user dictionary (`%LOCALAPPDATA%\ClayIME\rime`), because LevelDB's exclusive lock cannot be shared across apps. The TIP must never load `rime.dll` in-process. Each app connection gets its own Rime session in the single host, and all librime calls run on the host's main thread.
-- **The rime-client trusts strictly.** It verifies the pipe server's canonical exe path and user SID, and checks the protocol `VERSION` (`rime-client/src/lib.rs`), request id, host epoch and session id. The cold-connect deadline is 1500 ms and the per-request deadline is 120 ms. After a timeout or I/O error the client is permanently dead: **never replay an ambiguous key.** Do not fix upgrade bugs by loosening identity checks, deleting `LOCK` files or disabling learning.
+- **The rime-client trusts strictly.** It verifies the pipe server's canonical exe path and user SID, and checks the protocol `VERSION` (`rime-client/src/lib.rs`; the pipe name `ClayRime-v1-<SID>-<suffix>` in `transport.rs` has its own hardcoded `v1`), request id, host epoch and session id. Deadlines (`ConnectOptions::new`): cold connect 1500 ms, opening the session 3000 ms, each later request 400 ms. They were raised from 120 ms on purpose, because a timeout kills the session; do not shorten them. (Some crate READMEs still say 120 ms.) After a timeout or I/O error the client is permanently dead: **never replay an ambiguous key.** Do not fix upgrade bugs by loosening identity checks, deleting `LOCK` files or disabling learning.
 - **Keycodes and offsets differ by layer.** Rime gets X11 keysyms, not Windows VK codes (`native-tip/src/keymap.rs` converts them). Rime offsets are UTF-8 bytes, while TSF ranges are UTF-16.
-- **No model calls on the TSF thread.** Translation runs in a separate process and can be cancelled, length-limited and timed out. Default Chinese and English modes must never call Ollama. Only Ctrl+Enter (draft translation) and Ctrl+Alt+T (selection translation) do.
+- **No model calls on the TSF thread.** Translation runs in a separate process and can be cancelled, length-limited and timed out. Default Chinese and English modes must never send text to Ollama. Only Ctrl+Enter (draft translation) and Ctrl+Alt+T (selection translation) do. The one other call is a text-free model warm-up (`TranslationWorker::keep_warm`) when a draft starts within 15 minutes of the last translation, and on Ctrl+Alt+T.
 - **Privacy.** `diagnostics.rs` and the mascot protocol must never carry input text, key codes or candidates. The clipboard is written only when the user presses Ctrl+C on a selection-translation card.
 - **Hot-swap contract.** `clay_tip.dll` exports `ClayTipBusy()`. The loader polls `Generation` every second and swaps the DLL only when the thread is not composing, translating or showing a card. Old DLLs are never unloaded.
-- **Fixed identities.** `CLSID_CLAY` and `PROFILE_CLAY` in `native-tip/src/lib.rs` are also hardcoded in `registrar` and in `install-native.ps1` / `hot-update-native.ps1` (the `HKCU:\...\CLSID\{B8D7A560-...}\InprocServer32` path).
+- **Fixed identities.** `CLSID_CLAY` and `PROFILE_CLAY` in `native-tip/src/lib.rs` are also hardcoded in `tip-loader/src/lib.rs` (`CLSID_CLAY`), `native-test-host/src/process_activation.rs`, `registrar/src/main.rs` (as `CLSID_KEY` and the `PROFILE_SPEC` string) and `install-native.ps1` / `hot-update-native.ps1` (the `HKCU:\...\CLSID\{B8D7A560-...}\InprocServer32` path). Change all of them together, or not at all.
 
 ### Shared source files
 
@@ -77,11 +78,11 @@ Some files are compiled into several crates through `#[path]`. If you change one
 
 - `src/ollama.rs` → `translation-worker`
 - `native-tip/src/{gdi,skin,mascot_protocol}.rs` → `desktop-mascot`
-- `native-tip/src/candidate_ui.rs` and `mascot_protocol.rs` → the `native-tip` `skin-preview` example
+- `native-tip/src/candidate_ui.rs` (which pulls in `gdi.rs` and `skin.rs`) and `mascot_protocol.rs` → the `native-tip` `skin-preview` example
 
 ### native-tip layout
 
-`lib.rs` holds the COM factory, the TSF sinks, key handling and the draft/composition state machine, plus most of the tests. Supporting modules: `input_mode.rs` (Shift / Ctrl+Space toggle detection), `rime_bridge.rs` (broker connection with reconnect backoff), `translation.rs` (worker jobs and model warm-up), `selection.rs` (Ctrl+Alt+T card), `candidate_ui.rs` + `skin.rs` + `gdi.rs` (layered non-activating candidate window and mascot animation), `display_attributes.rs`, `diagnostics.rs`. `settings.json` is read once per process (`candidate_ui::settings()`).
+`lib.rs` holds the COM factory, the TSF sinks, key handling (including the Shift-tap and Ctrl+Space 中/英 toggles) and the draft/composition state machine, plus most of the tests. Supporting modules: `input_mode.rs` (keeps the TSF input-mode compartments in sync), `rime_bridge.rs` (broker connection with reconnect backoff), `translation.rs` (worker jobs and model warm-up), `selection.rs` (Ctrl+Alt+T card), `candidate_ui.rs` + `skin.rs` + `gdi.rs` (layered non-activating candidate window and mascot animation), `display_attributes.rs`, `diagnostics.rs`. `settings.json` is read once per process (`candidate_ui::settings()`).
 
 Runtime user data lives in `%LOCALAPPDATA%\ClayIME\`: `rime\`, `settings.json`, `diagnostics.log`.
 
