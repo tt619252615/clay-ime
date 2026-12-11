@@ -12,7 +12,7 @@ Layout: Rust crates in `crates/`, PowerShell scripts in `scripts/`, docs in `doc
 
 ## Build and test
 
-You need Windows x64, the Rust MSVC toolchain, and Visual C++ Build Tools / Windows SDK. Most crates use the `windows` crate, `std::os::windows` and Win32 APIs and only build for Windows; `desktop-mascot`, `rime-engine`, `translation-client` and `translation-worker` also build and run their tests on Linux. `vendor/rime/dist/lib/rime.dll` is not in git: download it at the exact version and hash listed in `vendor/SOURCES.md`. If a project-local toolchain exists in `.tools/`, the build scripts use it and leave the system PATH alone.
+You need Windows x64, the Rust MSVC toolchain, and Visual C++ Build Tools / Windows SDK. Most crates use the `windows` crate, `std::os::windows` and Win32 APIs and only build for Windows. The unit tests of `desktop-mascot`, `rime-engine`, `translation-client` and `translation-worker` also run on Linux (`cargo test`); that does not make their binaries Linux-buildable. `vendor/rime/dist/lib/rime.dll` is not in git: download it at the exact version and hash listed in `vendor/SOURCES.md`. If a project-local toolchain exists in `.tools/`, the build scripts use it and leave the system PATH alone.
 
 **There is no Cargo workspace.** Each crate has its own `Cargo.lock`, so always pass `--manifest-path` and `--locked`. Crates still share code through path dependencies (`native-tip` → `rime-client`, `translation-client`; `rime-host` → `rime-client`, `rime-engine`): a change to `rime-client` needs `native-tip` and `rime-host` tested too.
 
