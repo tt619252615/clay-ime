@@ -32,3 +32,11 @@
 /crates/rime-host/test-data/
 /crates/rime-engine/setup-test-user-data/
 *.bak
+
+# Left behind at the old locations by checkouts from before crates/: Rime test
+# dictionaries (LevelDB) and smoke results. Never commit them; safe to delete.
+/rime-engine/test-user-data/
+/rime-engine/setup-clean-*/
+/rime-engine/setup-test-user-data/
+/rime-host/test-data/
+/rime-host/ipc-smoke-results.json

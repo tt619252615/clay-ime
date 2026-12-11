@@ -29,6 +29,6 @@
 
 如果快捷键与某个应用冲突、候选条位置不对、翻译失败或出现丢字，告诉我：应用名称、操作步骤、实际表现即可。不需要再逐项跑验收。
 
-项目与构建/卸载说明：C:\Users\t1573\Documents\workspace\clay-ime\README.md
+项目与构建/卸载说明：仓库里的 docs\DEVELOPMENT.md（安装包里的 DEVELOPMENT.md）
 
 

@@ -11,7 +11,7 @@
 ```powershell
 $crates = 'translation-client','translation-worker','rime-engine','rime-client','rime-host','native-tip','registrar'
 foreach ($crate in $crates) {
-    cargo test --manifest-path "$crate/Cargo.toml" --locked
+    cargo test --manifest-path "crates/$crate/Cargo.toml" --locked
     if ($LASTEXITCODE -ne 0) { throw "$crate tests failed" }
 }
 ```

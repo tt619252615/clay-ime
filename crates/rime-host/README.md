@@ -125,17 +125,17 @@ same user dictionary. `--test-delay-ms` is accepted **only in debug builds**.
 Use the project-local Rust environment, then:
 
 ```powershell
-cargo test --manifest-path rime-client/Cargo.toml --locked
-cargo build --manifest-path rime-client/Cargo.toml --bin clay-rime-probe --locked
-cargo build --manifest-path rime-host/Cargo.toml --locked
-cargo run --manifest-path rime-host/Cargo.toml --example ipc_smoke --locked
-cargo build --manifest-path rime-host/Cargo.toml --release --locked
+cargo test --manifest-path crates/rime-client/Cargo.toml --locked
+cargo build --manifest-path crates/rime-client/Cargo.toml --bin clay-rime-probe --locked
+cargo build --manifest-path crates/rime-host/Cargo.toml --locked
+cargo run --manifest-path crates/rime-host/Cargo.toml --example ipc_smoke --locked
+cargo build --manifest-path crates/rime-host/Cargo.toml --release --locked
 ```
 
-`ipc_smoke` also needs the already-built `rime-engine/target/debug/clay-rime-setup.exe`.
+`ipc_smoke` also needs the already-built `crates/rime-engine/target/debug/clay-rime-setup.exe`.
 Run real Windows IPC tests with a normal desktop user token: the Codex filesystem
 sandbox token cannot create the required secured global mutex. Every smoke test
-uses fresh directories under `rime-host/test-data/` and unique pipe names. The
+uses fresh directories under `crates/rime-host/test-data/` and unique pipe names. The
 default-start test overrides only the child processes' `LOCALAPPDATA`, never the
 user's real environment or actual dictionary.
 

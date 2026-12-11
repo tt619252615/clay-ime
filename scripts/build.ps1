@@ -50,7 +50,11 @@ Copy-Item -LiteralPath "$repo\crates\rime-client\target\release\clay-rime-contro
 Copy-Item -Path "$repo\vendor\rime-data\*" -Destination "$stage\data" -Recurse -Force
 Copy-Item -LiteralPath "$repo\vendor\rime\LICENSE.txt" -Destination "$stage\licenses\librime-LICENSE.txt"
 Copy-Item -LiteralPath "$repo\vendor\SOURCES.md" -Destination "$stage\licenses\SOURCES.md"
-Copy-Item -LiteralPath "$repo\README.md" -Destination "$stage\README.md"
+# The repository README is only a homepage now: the package ships the usage
+# guide as its README (keys, settings, desktop Taotao) and the install, upgrade
+# and uninstall steps as DEVELOPMENT.md.
+Copy-Item -LiteralPath "$repo\docs\GUIDE.md" -Destination "$stage\README.md"
+Copy-Item -LiteralPath "$repo\docs\DEVELOPMENT.md" -Destination "$stage\DEVELOPMENT.md"
 Set-Content -LiteralPath "$stage\VERSION.txt" -Value $Version -Encoding utf8
 if ($CompatibleBrokerVersion) {
     Set-Content -LiteralPath "$stage\BROKER-VERSION.txt" -Value $CompatibleBrokerVersion -Encoding utf8

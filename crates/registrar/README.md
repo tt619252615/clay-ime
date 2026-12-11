@@ -31,8 +31,8 @@ clay-registrar.exe --unregister
 ## Explicit temporary session activation
 
 ```powershell
-clay-registrar.exe --activate-session C:\Users\t1573\Documents\workspace\clay-before-session.json
-clay-registrar.exe --restore-session C:\Users\t1573\Documents\workspace\clay-before-session.json
+clay-registrar.exe --activate-session <folder that holds the repo>\clay-before-session.json
+clay-registrar.exe --restore-session <folder that holds the repo>\clay-before-session.json
 ```
 
 These commands temporarily change the input method for all threads on the **current desktop**, using only `TF_IPPMF_FORSESSION`. They do not set a default or use enable/disable flags. They require an explicit absolute `.json` path inside this build's workspace. Activation obtains the previous keyboard profile through `GetActiveProfile`, validates all identities, writes every `TF_INPUTPROCESSORPROFILE` field to a new file with `create_new` (never overwrites), and flushes the file before requesting Clay activation. A failed activation retains the recovery file. An already existing path blocks activation.
@@ -44,8 +44,8 @@ An activation `S_OK` is not proof that every host loaded the TIP, nor that text 
 ## Explicit versioned DLL-pointer upgrade
 
 ```powershell
-clay-registrar.exe --upgrade-dll C:\Clay\0.2.1\clay_tip.dll C:\Clay\0.2.0\clay_tip.dll C:\Users\t1573\Documents\workspace\clay-upgrade-backup.json
-clay-registrar.exe --rollback-dll C:\Users\t1573\Documents\workspace\clay-upgrade-backup.json
+clay-registrar.exe --upgrade-dll C:\Clay\0.2.1\clay_tip.dll C:\Clay\0.2.0\clay_tip.dll <folder that holds the repo>\clay-upgrade-backup.json
+clay-registrar.exe --rollback-dll <folder that holds the repo>\clay-upgrade-backup.json
 ```
 
 Use immutable version directories. Upgrade confirms the fixed installed Clay CLSID/profile/language/category, checks that the current canonical HKCU COM DLL path exactly matches the explicitly supplied old path, probes the new DLL's basic COM interfaces, and saves a new durable JSON backup before touching the pointer. The backup records the original raw DLL path, both canonical paths, `Apartment` threading model, fixed identities and the current process token user's binary SID (hex encoding). The backup must be a new absolute workspace `.json` file; an existing file aborts the operation.

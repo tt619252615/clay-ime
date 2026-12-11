@@ -66,14 +66,14 @@ licenses, source revisions and deployment files.
 With Rust's `x86_64-pc-windows-msvc` toolchain and the project-local Cargo setup:
 
 ```powershell
-cargo test --manifest-path rime-engine/Cargo.toml --locked
-cargo run --manifest-path rime-engine/Cargo.toml --example smoke --locked
-cargo build --manifest-path rime-engine/Cargo.toml --bin clay-rime-setup --release --locked
+cargo test --manifest-path crates/rime-engine/Cargo.toml --locked
+cargo run --manifest-path crates/rime-engine/Cargo.toml --example smoke --locked
+cargo build --manifest-path crates/rime-engine/Cargo.toml --bin clay-rime-setup --release --locked
 ```
 
 The real-engine smoke checks `nihao` -> `你好`, `zhongguo` -> `中国`,
 `shijie` -> `世界`, independent concurrent sessions, cross-thread serialization,
-and finalize/reload. It writes only `rime-engine/test-user-data/`.
+and finalize/reload. It writes only `crates/rime-engine/test-user-data/`.
 
 Installer predeployment (run **before** activating the TIP):
 

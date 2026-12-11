@@ -3,8 +3,8 @@
 This is **not the input method and not a replacement input panel**. It is a fresh, isolated test application containing only its own `RICHEDIT50W` text control. It never reads another application's text, injects keys, simulates `WM_CHAR`, or changes input-method registration. Default startup does not select a named profile.
 
 ```powershell
-clay-native-test-host.exe --output C:\Users\t1573\Documents\workspace\clay-test-result.json
-clay-native-test-host.exe --output C:\Users\t1573\Documents\workspace\clay-test-result.json --activate-clay
+clay-native-test-host.exe --output <folder that holds the repo>\clay-test-result.json
+clay-native-test-host.exe --output <folder that holds the repo>\clay-test-result.json --activate-clay
 ```
 
 The window is titled **陶陶输入法 · TEST HOST**. The initial text is `Before:  | After`, with the caret at UTF-16 offset 8, between the preserved sentinels. Manually select 陶陶 and type using ordinary UI interaction. Press **Ctrl+S** or close the window to save only this test control's text, selection and TSF diagnostics to the explicit workspace JSON path. Saving overwrites that explicitly selected test-result file; it never saves arbitrary user documents. Without `--output`, no result file is written.
