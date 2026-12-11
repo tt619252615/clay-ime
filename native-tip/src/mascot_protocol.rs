@@ -6,10 +6,18 @@
 //! message window. Clicking the mascot's 中/英 badge posts `WM_CLAY_UI` /
 //! `UI_TOGGLE_MODE` back to the message window of the foreground app.
 //! Reports carry the mode and what the input method is doing, never text.
+//!
+//! Before a report whose `poke` is set, the input method may post
+//! `WM_CLAY_MASCOT_NUDGE` with the kind of keystroke (`Nudge`). A mascot
+//! that does not know that message ignores it and still sees the poke; one
+//! that does not get it (an older input method) treats the poke as a Key.
+//! Reports themselves are unchanged, so both sides can be any version.
 
 pub const MASCOT_CLASS: &str = "ClayDesktopMascot";
 /// WM_APP + 0x41.
 pub const WM_CLAY_MASCOT: u32 = 0x8000 + 0x41;
+/// WM_APP + 0x42. WPARAM is an encoded `Nudge`; LPARAM as in WM_CLAY_MASCOT.
+pub const WM_CLAY_MASCOT_NUDGE: u32 = 0x8000 + 0x42;
 /// WM_APP + 0x31, the input method's own UI message (candidate_ui.rs).
 pub const WM_CLAY_UI: u32 = 0x8000 + 0x31;
 pub const UI_TOGGLE_MODE: usize = 5;
@@ -25,11 +33,46 @@ pub enum Activity {
     Failed,
 }
 
+/// What kind of keystroke a poke was, so Taotao can react to it. Only the
+/// kind, never the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Nudge {
+    /// A character joined the draft; also every poke without a nudge.
+    #[default]
+    Key,
+    /// Backspace.
+    Erase,
+    /// A candidate was picked into the draft.
+    Pick,
+    /// The draft was output into the document.
+    Commit,
+}
+impl Nudge {
+    pub fn encode(self) -> usize {
+        match self {
+            Nudge::Key => 0,
+            Nudge::Erase => 1,
+            Nudge::Pick => 2,
+            Nudge::Commit => 3,
+        }
+    }
+    pub fn decode(value: usize) -> Option<Self> {
+        Some(match value {
+            0 => Nudge::Key,
+            1 => Nudge::Erase,
+            2 => Nudge::Pick,
+            3 => Nudge::Commit,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub english: bool,
     pub activity: Activity,
-    /// A keystroke reached the draft, or it was committed: small hop.
+    /// A keystroke reached the draft, or it was output: she reacts (see
+    /// `Nudge` for the kind).
     pub poke: bool,
     /// This app just came to the foreground; its window is the one to toggle.
     pub focus: bool,
@@ -95,5 +138,19 @@ mod tests {
             }
         }
         assert_eq!(Report::decode(0x70), None);
+    }
+    #[test]
+    fn nudges_round_trip_and_reject_garbage() {
+        for nudge in [Nudge::Key, Nudge::Erase, Nudge::Pick, Nudge::Commit] {
+            assert_eq!(Nudge::decode(nudge.encode()), Some(nudge));
+        }
+        assert_eq!(Nudge::decode(4), None);
+        // Reports keep their old encoding: what an older mascot accepts.
+        let poke = Report {
+            poke: true,
+            activity: Activity::Typing,
+            ..Default::default()
+        };
+        assert_eq!(poke.encode(), 2 | 1 << 4);
     }
 }
