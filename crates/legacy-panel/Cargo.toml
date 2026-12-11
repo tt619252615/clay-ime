@@ -1,0 +1,25 @@
+[package]
+name = "clay-ime"
+version = "0.1.0"
+edition = "2021"
+description = "Archived input-panel experiment; scripts/build.ps1 builds the actual TSF input method"
+
+[features]
+legacy-panel = []
+
+[[bin]]
+name = "clay-legacy-panel"
+path = "src/main.rs"
+required-features = ["legacy-panel"]
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
