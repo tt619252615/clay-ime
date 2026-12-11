@@ -52,8 +52,9 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Rare events only (hidden for / back from full screen), appended to the
-/// file the input method writes. Window class names only, never titles.
+/// Occasional events (hidden for / back from full screen, 中/英 changes),
+/// appended to the file the input method writes. Window class names and the
+/// mode only, never titles or text.
 fn log(code: &str, detail: &str) {
     use std::io::Write;
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
@@ -346,26 +347,79 @@ unsafe fn fullscreen_in_front(app: &App) -> Option<String> {
         return None;
     }
     let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
-    let maximized = IsZoomed(foreground) != 0 && style & WS_CAPTION == WS_CAPTION;
-    let mut rect: RECT = std::mem::zeroed();
+    let captioned = style & WS_CAPTION == WS_CAPTION;
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let covers = GetWindowRect(foreground, &mut rect) != 0
-        && GetMonitorInfoW(monitor, &mut info) != 0
-        && rect.left <= info.rcMonitor.left
-        && rect.top <= info.rcMonitor.top
-        && rect.right >= info.rcMonitor.right
-        && rect.bottom >= info.rcMonitor.bottom;
+    let mut window: RECT = std::mem::zeroed();
+    let mut client: RECT = std::mem::zeroed();
+    let mut origin = POINT { x: 0, y: 0 };
+    if GetMonitorInfoW(monitor, &mut info) == 0
+        || GetWindowRect(foreground, &mut window) == 0
+        || GetClientRect(foreground, &mut client) == 0
+        || ClientToScreen(foreground, &mut origin) == 0
+    {
+        return None;
+    }
+    let client = RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    };
+    let looks = full_screen_look(
+        window,
+        client,
+        info.rcMonitor,
+        captioned,
+        IsZoomed(foreground) != 0,
+    );
     // "Busy" does not say which monitor: trusted only with a single one, so a
     // video full screen on the other monitor never hides her here.
     let single_monitor = GetSystemMetrics(SM_CMONITORS) <= 1;
     let via = match shell_state() {
-        _ if covers && !maximized => "window",
+        _ if looks == FullScreenLook::Covers => "window",
         QUNS_RUNNING_D3D_FULL_SCREEN => "exclusive",
-        QUNS_BUSY if !maximized && single_monitor => "shell",
+        QUNS_BUSY if looks != FullScreenLook::Ordinary && single_monitor => "shell",
         _ => return None,
     };
     Some(format!("class={class} via={via}"))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullScreenLook {
+    /// Covers the whole monitor like a full-screen app.
+    Covers,
+    /// An ordinary window that shows its title bar: maximized, or sized to
+    /// fill the monitor by hand or by a window manager (FancyZones). Window
+    /// rectangles include the invisible resize borders, so such a window's
+    /// rectangle covers the monitor too.
+    Ordinary,
+    /// Neither: smaller than the monitor without a title bar.
+    Other,
+}
+/// How the window in front looks on its monitor (screen coordinates).
+/// Players that keep the caption style in full screen move the title bar off
+/// the monitor, so their client area covers it; an ordinary window's title
+/// bar stays on screen.
+fn full_screen_look(
+    window: RECT,
+    client: RECT,
+    monitor: RECT,
+    captioned: bool,
+    maximized: bool,
+) -> FullScreenLook {
+    let covers = |r: &RECT| {
+        r.left <= monitor.left
+            && r.top <= monitor.top
+            && r.right >= monitor.right
+            && r.bottom >= monitor.bottom
+    };
+    if captioned && (maximized || !covers(&client)) {
+        FullScreenLook::Ordinary
+    } else if covers(&window) {
+        FullScreenLook::Covers
+    } else {
+        FullScreenLook::Other
+    }
 }
 /// Windows' own "a full-screen app is in front" state, asked at most once a
 /// second (the answer comes from the shell).
@@ -440,24 +494,25 @@ unsafe fn raise(app: &App) {
         );
     }
 }
-/// Threads that keys typed now go to: the one owning the foreground window,
-/// and the one owning the keyboard focus inside it when that is another
-/// thread (Store apps under ApplicationFrameHost, WebView2, other
-/// cross-thread child windows). Zero when nothing is in front.
-unsafe fn keyboard_threads() -> (u32, u32) {
+/// The thread keys typed now go to: the one owning the keyboard focus in the
+/// foreground window, which can be another thread or process than the window
+/// itself (Store apps under ApplicationFrameHost, WebView2, other
+/// cross-thread child windows); the foreground window's own thread when
+/// nothing in it has the focus. Zero when nothing is in front. The input
+/// method decides when to report with the same rule (candidate_ui.rs).
+unsafe fn keyboard_thread() -> u32 {
     let foreground = GetForegroundWindow();
     if foreground.is_null() {
-        return (0, 0);
+        return 0;
     }
     let front = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
     let mut info: GUITHREADINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    let focus = if GetGUIThreadInfo(front, &mut info) != 0 && !info.hwndFocus.is_null() {
+    if GetGUIThreadInfo(front, &mut info) != 0 && !info.hwndFocus.is_null() {
         GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut())
     } else {
         front
-    };
-    (front, focus)
+    }
 }
 /// The input method that reported last is the one keys go to now.
 unsafe fn tip_in_foreground(app: &App) -> bool {
@@ -465,8 +520,7 @@ unsafe fn tip_in_foreground(app: &App) -> bool {
         return false;
     }
     let tip = GetWindowThreadProcessId(app.tip, std::ptr::null_mut());
-    let (front, focus) = keyboard_threads();
-    tip != 0 && (tip == front || tip == focus)
+    tip != 0 && tip == keyboard_thread()
 }
 
 /// Size for the monitor the corner is on, and keep her inside that monitor's
@@ -708,15 +762,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return Some(0);
             }
-            // The report comes from the app in front (input methods only
-            // report while their window is in the foreground), so its window
-            // is where the badge's toggle goes, also when the mascot started
-            // after that app was already focused.
+            // Only the input method that keys go to drives the badge, and
+            // its window is where the badge's toggle goes (also when the
+            // mascot started after that app was focused). Others in the app
+            // in front can still report: the frame's thread when keys go to
+            // a WebView2 or Store app inside it, or an older input method
+            // that reports by foreground window and has not been swapped.
             let sender = GetWindowThreadProcessId(tip, std::ptr::null_mut());
-            let (front, focus) = keyboard_threads();
-            if report.focus || (sender != 0 && (sender == front || sender == focus)) {
-                app.tip = tip;
+            if sender == 0 || sender != keyboard_thread() {
+                return Some(0);
             }
+            app.tip = tip;
             if report.english != (app.pet.mode == skin::InputMode::English) {
                 log(
                     "mode_report",
@@ -892,5 +948,54 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match result {
         Ok(Some(value)) => value,
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+    #[test]
+    fn only_real_full_screen_windows_hide_her() {
+        let monitor = r(1920, 0, 3840, 1080);
+        // Borderless full screen (browser F11, most players).
+        let full = r(1920, 0, 3840, 1080);
+        assert_eq!(
+            full_screen_look(full, full, monitor, false, false),
+            FullScreenLook::Covers
+        );
+        // A player that keeps the caption style pushes the title bar off
+        // the monitor: its client area covers it.
+        let window = r(1912, -31, 3848, 1088);
+        assert_eq!(
+            full_screen_look(window, monitor, monitor, true, false),
+            FullScreenLook::Covers
+        );
+        // Sized to fill a monitor without a taskbar (FancyZones, dragged
+        // edges): invisible borders make the window rect cover it, but the
+        // title bar is on screen.
+        let client = r(1920, 31, 3840, 1080);
+        assert_eq!(
+            full_screen_look(window, client, monitor, true, false),
+            FullScreenLook::Ordinary
+        );
+        // Maximized with an auto-hiding taskbar.
+        assert_eq!(
+            full_screen_look(window, client, monitor, true, true),
+            FullScreenLook::Ordinary
+        );
+        // A small borderless window, such as a splash screen.
+        let small = r(2000, 100, 2400, 400);
+        assert_eq!(
+            full_screen_look(small, small, monitor, false, false),
+            FullScreenLook::Other
+        );
     }
 }

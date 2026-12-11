@@ -197,6 +197,12 @@ impl CandidateUi {
     pub fn pet_deactivate(&mut self) {
         self.pet.deactivate();
     }
+    /// Keyboard focus moved to or within this thread: report if keys now go
+    /// here. Keys typed in English mode pass straight through and never
+    /// report, so without this the badge would not follow such a switch.
+    pub fn pet_follow_focus(&mut self) {
+        unsafe { link_follow_foreground(&mut self.pet.data) };
+    }
     /// Without a composition there is no fresh text extent: prefer the system
     /// caret of the focused window over a stale anchor from an earlier edit.
     pub fn anchor_to_caret(&mut self) {
@@ -592,16 +598,19 @@ unsafe fn link_foreground_is_ours() -> bool {
     if foreground.is_null() {
         return false;
     }
-    let me = GetCurrentThreadId();
+    // Keys go to the thread owning the focus window, which can differ from
+    // the foreground window's (WebView2, Store apps); the foreground thread
+    // only when nothing has the focus. desktop-mascot's keyboard_thread()
+    // uses the same rule, so only this thread's reports drive the badge.
     let front = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
-    if front == me {
-        return true;
-    }
     let mut info: GUITHREADINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    GetGUIThreadInfo(front, &mut info) != 0
-        && !info.hwndFocus.is_null()
-        && GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut()) == me
+    let keys = if GetGUIThreadInfo(front, &mut info) != 0 && !info.hwndFocus.is_null() {
+        GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut())
+    } else {
+        front
+    };
+    keys != 0 && keys == GetCurrentThreadId()
 }
 unsafe fn link_follow_foreground(data: &mut LinkData) {
     let ours = data.active && link_foreground_is_ours();
