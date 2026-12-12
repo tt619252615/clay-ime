@@ -13,7 +13,27 @@
 - `crates/desktop-mascot`：桌面陶陶 `clay-mascot.exe`，每个用户会话一个独立进程。输入法只向它报告中/英和正在做什么，不发送输入内容。
 - `crates/native-test-host`：启用 TSF 的验收用测试窗口，不是产品。`crates/legacy-panel`：早期浮窗实验，已归档（[LEGACY-FLOAT.md](LEGACY-FLOAT.md)）。
 
-复用本机 `kaelri/hy-mt2:1.8b-q4_K_M`，只访问 `127.0.0.1:11434`，禁用代理和重定向。默认中文/英文均不发翻译请求。正常GUI不保存翻译历史；Rime会在 `%LOCALAPPDATA%/ClayIME/rime` 保存配置、缓存和用户词频，这是预期的本地学习数据。
+0.3.3 默认使用本机 `kaelri/hy-mt2:1.8b-q4_K_M` 和 `127.0.0.1:11434`。翻译程序仅接受回环地址，禁用代理和重定向。普通中英文输入不会发送翻译请求，输入法界面不保存翻译历史。Rime 在 `%LOCALAPPDATA%/ClayIME/rime` 保存配置、缓存和用户词频。
+
+## 核对翻译程序
+
+0.3.3 的 `clay-translate.exe` 使用 `crates/translation-worker/src/ollama.rs` 中的 `DEFAULT_ENDPOINT`。若 Windows 保留了默认端口，先选择可用的本机端口，将 Ollama 的 `OLLAMA_HOST` 和该常量的端口设为一致，重启 Ollama，再用新的包版本号构建。常量使用完整的 HTTP 地址，主机保持 `127.0.0.1`。
+
+可在 PowerShell 中用以下命令查看应用加载过的 Clay DLL。将 `notepad` 换成目标进程名。热更新后旧 DLL 可能仍在内存中，若出现多个路径，结合 `diagnostics.log` 的 `loader_hot_update_applied` 事件核对版本。
+
+```powershell
+Get-Process -Name notepad -Module | Where-Object ModuleName -eq 'clay_tip.dll' | Select-Object FileName
+```
+
+在仓库根目录运行以下命令。将版本号换成目标应用加载的 `clay_tip.dll` 所在目录名。若有多个版本，逐个测试。示例仅发送固定测试句。
+
+```powershell
+$version = '0.3.3'
+$worker = (Resolve-Path -LiteralPath ".\dist\native\$version\clay-translate.exe").Path
+cargo run --locked --manifest-path crates/translation-client/Cargo.toml --example smoke -- "$worker"
+```
+
+输出 `translation=...` 后，再到目标应用里用 Ctrl+Enter 验证英文上屏。事件判据见[测试记录](TESTING.md)。
 
 ## 构建与校验
 
@@ -82,7 +102,7 @@ cd <your-checkout>\clay-ime
 
 这是开发测试版，不承诺全应用兼容。当前证据和未完成项见 [TESTING.md](TESTING.md) / [PLAN.md](PLAN.md)。独立 `crates/native-test-host` 是启用TSF的验收控件，明确不是产品输入面板；其截图、动画、单元测试或注册成功均不能替代真实中文/英文/翻译上屏证据。
 
-尚需实际验收普通输入、候选、快捷键、选区漂移、取消、模型失败、密码/私密输入范围，以及Notepad/浏览器/VS Code。首版仅x64桌面范围；x86、UWP/AppContainer、UI-less及系统托盘按钮兼容未宣称支持。模型译文可能不准确，重要内容请检查。
+ChatGPT 桌面端已完成中文提交和草稿译英提交。记事本、浏览器和 VS Code 仍需覆盖普通输入、候选、快捷键、选区漂移、取消、模型失败和密码/私密输入范围。首版仅面向 x64 桌面应用，x86、UWP/AppContainer、UI-less 及系统托盘按钮兼容性待验证。模型译文可能不准确，重要内容请检查。
 
 依赖来源见 [vendor/SOURCES.md](../vendor/SOURCES.md)；官方预编译Rime含GPL-3.0 octagram插件，不能把整个发行包标为纯MIT/BSD。完整许可证随词库和包保留，公开分发时必须审查对应义务。
 
