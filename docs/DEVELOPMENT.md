@@ -74,7 +74,7 @@ cd <your-checkout>\clay-ime
 .\scripts\switch-compatible-tip.ps1 -ExpectedOldVersion 0.2.4 -NewVersion 0.2.6
 ```
 
-这次从 PR 提交 `3db7db7` 构建；客户端的 broker 协议与 0.2.2 兼容，词库清单一致。安装前通过该版本客户端在独立会话查询了拼音候选，未提交文字。兼容包锁定具体 sibling 包并校验其清单，保留路径、SID 和协议校验，切换时不停止已运行的共享 broker。必须保留共享 broker 版本目录；此做法不适用于不兼容的协议或词库升级。一般安装/升级脚本会拒绝兼容包，避免误换共享 broker。之后要做完整升级：先用切换时打印的回滚快照运行 `clay-registrar.exe --rollback-dll <快照>` 回到完整包，关闭应用后再运行 `scripts\upgrade.ps1`，`-ExpectedOldVersion` 填那个完整包的版本。
+这次从 PR 提交 `3db7db7` 构建；客户端的 broker 协议与 0.2.2 兼容，词库清单一致。安装前通过该版本客户端在独立会话查询了拼音候选，未提交文字。兼容包锁定具体 sibling 包并校验其清单，保留路径、SID 和协议校验，切换时不停止已运行的共享 broker。必须保留共享 broker 版本目录；此做法不适用于不兼容的协议或词库升级。一般安装/升级脚本会拒绝兼容包，避免误换共享 broker。之后要做完整升级：用切换时打印的回滚快照运行 `clay-registrar.exe --rollback-dll <快照>`，切换过多次的从最近一次起逐个回滚，直到 `install.ps1 -Status` 显示完整包的 `clay_tip.dll`。关闭应用后，如果正在运行的拼音服务（`(Get-Process clay-rime-host).Path`）不在那个完整包的目录里，先用它所在目录的 `clay-rime-control.exe --shutdown <那个 clay-rime-host.exe 的绝对路径>` 停掉它，再运行 `scripts\upgrade.ps1`，`-ExpectedOldVersion` 填那个完整包的版本。
 
 新启动的应用进程加载新 TIP；已经驻留旧 DLL 的应用不会自动热替换，需要完整退出后重开该应用，但无需注销 Windows。不重新打开的 0.2.2 应用仍与原服务匹配；依赖其他路径的旧版本（如 0.2.4）不因本步骤变得兼容。
 
