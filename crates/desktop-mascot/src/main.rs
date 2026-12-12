@@ -1012,7 +1012,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 PetHit::Badge => app.pet.greet(),
                 PetHit::Sprite if app.pet.collapsed => collapse(app, false),
                 PetHit::Sprite if press.since.elapsed().as_millis() >= 650 => {
-                    app.pet.play(app.pet.signature());
+                    app.pet.play(Antic::Story);
                 }
                 PetHit::Sprite => app.pet.greet(),
                 PetHit::Collapse => collapse(app, true),

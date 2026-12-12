@@ -30,7 +30,11 @@
 
 ![星航少女、薄荷垂耳兔、云朵双星、海星小汐、折纸小狐和秋日小画师](previews/looks-chibi.gif)
 
-![星燃挥旗、澜汐听海螺、小棉芯玩拼图，随后比心](previews/looks-show.gif)
+![星燃绕行土星、澜汐的小鲸鱼跃出海面、小棉芯拼好伙伴，随后各自回应摸头](previews/looks-show.gif)
+
+[二次元女生动图](previews/looks-portraits.gif) · [六套换装动图](previews/looks-wardrobe.gif)
+
+每组动图里的角色同时开始演出，随后同时触发摸头回应。`desktop-mascot/src/routine.rs` 定义各自的动作时长、出场顺序、连拍和摸头反应。`props.rs` 绘制与动作配合的纸飞机、星轨、花瓣和其他道具。
 
 [二次元角色的三连动作](previews/looks-cast.png) · [玩偶的三连动作](previews/looks-ai.png) · [其他六套换装](previews/looks-costumes.png)
 
@@ -44,8 +48,9 @@
 foreach ($group in 'pairs', 'cast', 'ai', 'costumes') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.png" $group
 }
-cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- assets/previews/looks-show.gif show
-cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- assets/previews/looks-chibi.gif chibi
+foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe') {
+    cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.gif" $group
+}
 ```
 
 ### 素纸与墨夜预览

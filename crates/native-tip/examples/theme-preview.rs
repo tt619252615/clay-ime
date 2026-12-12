@@ -69,13 +69,14 @@ fn animate(path: &str, cast: &[Look]) -> image::ImageResult<()> {
     let mut frames = Vec::new();
     let start = Instant::now();
     let delay = if story { 90 } else { 50 };
-    for i in 0..76 {
+    let frame_count = if story { 90 } else { 76 };
+    for i in 0..frame_count {
         std::thread::sleep(Duration::from_millis(i * delay).saturating_sub(start.elapsed()));
         if story {
             for (pet, _, _) in &mut actors {
                 match i {
-                    5 => pet.play(pet.signature()),
-                    54 => pet.play(pet::Antic::Heart),
+                    5 => pet.play(pet::Antic::Story),
+                    68 => pet.play(pet::Antic::Nuzzle),
                     _ => {}
                 }
                 pet.tick();
@@ -203,6 +204,32 @@ fn main() -> image::ImageResult<()> {
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
             "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto]),
+            "portraits" => {
+                return animate(
+                    &path,
+                    &[
+                        Look::Nova,
+                        Look::Mint,
+                        Look::Lyra,
+                        Look::Tide,
+                        Look::Kite,
+                        Look::Maple,
+                    ],
+                )
+            }
+            "wardrobe" => {
+                return animate(
+                    &path,
+                    &[
+                        Look::Cat,
+                        Look::Star,
+                        Look::Peach,
+                        Look::Dj,
+                        Look::Cake,
+                        Look::Panda,
+                    ],
+                )
+            }
             "chibi" => {
                 return animate(
                     &path,
@@ -220,7 +247,7 @@ fn main() -> image::ImageResult<()> {
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, chibi, or show"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, or show"),
         };
         return gallery(&path, group);
     }
