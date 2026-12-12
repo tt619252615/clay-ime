@@ -24,6 +24,8 @@
 - **Ctrl+Enter** → 整句译成英文，只有英文上屏。
 - 不想选词：一口气打 `womingtiansandiankaihui`，直接 Ctrl+Enter → "I have a meeting at 3 tomorrow."。
 
+**提示“无法连接本机 Ollama”时**，先确认 Ollama 已启动，并用 `ollama list` 检查本机是否有 `kaelri/hy-mt2:1.8b-q4_K_M`。若升级后只有个别应用失败，先保存草稿，完整退出并重开该应用。若改过 Ollama 端口，按[核对翻译程序](DEVELOPMENT.md#核对翻译程序)检查该应用使用的版本。
+
 候选条第一格显示当前语言（中 / 英），底部提示下一步可以按什么。草稿未上屏时切换窗口、点击别处或切换输入法，草稿按原样保留在原处（拼音按字母），不会被删除；只有 Esc 会主动丢弃。
 
 不再需要 F8 / Ctrl+Shift+F12 / Ctrl+Alt+E：草稿就是默认中文输入，这些键交还给应用。
