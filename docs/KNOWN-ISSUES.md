@@ -7,7 +7,7 @@
 - 实际错误：`Rime pipe belongs to a different executable; refusing connection`。
 - 根因：进程内 DLL 保留旧包路径；新旧包共享同一管道，客户端严格校验服务可执行文件路径。
 - 暂行恢复：回滚匹配注册及 broker；Esc 清除失败状态。不自动重放未知按键。
-- 对协议与词库兼容的版本，可用 `scripts/hot-update.ps1` 保留原 broker 并让已运行的应用空闲时换 DLL，或用 `scripts/switch-compatible-tip.ps1` 只切换新启动应用加载的 DLL（已运行应用需重开）。用过热更新后，`switch-compatible-tip.ps1` 会拒绝执行；`upgrade.ps1` 也会拒绝，但在那之前已经停掉旧 broker、重新部署词库并启停过新 broker，不要在这种机器上运行它。不兼容 broker 的升级：没用过热更新的机器可以关闭应用后用 `upgrade.ps1`，应用不关闭时仍没有可用路径；用过热更新的机器即使关闭应用也没有。
+- 对协议与词库兼容的版本，可用 `scripts/hot-update.ps1` 保留原 broker 并让已运行的应用空闲时换 DLL，或用 `scripts/switch-compatible-tip.ps1` 只切换新启动应用加载的 DLL（已运行应用需重开）。用过热更新后，`switch-compatible-tip.ps1` 会拒绝执行；`upgrade.ps1` 也会拒绝，但在那之前已经停掉旧 broker、重新部署词库并启停过新 broker，不要在这种机器上运行它。不兼容 broker 的升级：当前注册的是完整安装包时，关闭应用后可用 `upgrade.ps1`（切到兼容包的机器先用 `clay-registrar.exe --rollback-dll` 回到完整包）；应用不关闭时没有可用路径；用过热更新的机器即使关闭应用也没有。
 - 修复方向：明确版本协调/稳定服务部署协议、迁移及回滚顺序；保留身份校验，不通过放宽校验或删除词库锁掩盖问题。
 - 验收：至少两个旧版应用保持运行，升级/取消/回滚后新旧应用均符合明确行为，不丢字、不连接错误服务。
 
