@@ -250,7 +250,8 @@ impl Pet {
             Look::Minto => ["玩拼图", "举起小机器人", "贴贴机器人"],
             Look::Grok | Look::Nova => ["挥发车旗", "发射火箭", "捧起星球"],
             Look::Gemini | Look::Lyra => ["看水晶球", "召唤双星", "抱星星玩偶"],
-            Look::DeepSeek | Look::Tide => ["听海螺", "吹海洋泡泡", "抱小蓝鲸"],
+            Look::DeepSeek => ["听贝壳", "吹海洋泡泡", "抱小蓝鲸"],
+            Look::Tide => ["听海螺", "吹海洋泡泡", "抱小蓝鲸"],
             Look::Qwen | Look::Kite => ["折彩纸", "放飞纸鹤", "指尖停蝶"],
             Look::Claude | Look::Maple => ["画速写", "展示向日葵", "喝热可可"],
         };

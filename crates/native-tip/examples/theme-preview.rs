@@ -203,7 +203,7 @@ fn main() -> image::ImageResult<()> {
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
             "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto]),
-            "plush" => {
+            "chibi" => {
                 return animate(
                     &path,
                     &[
@@ -220,7 +220,7 @@ fn main() -> image::ImageResult<()> {
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, plush, or show"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, or show"),
         };
         return gallery(&path, group);
     }

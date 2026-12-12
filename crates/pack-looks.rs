@@ -19,8 +19,6 @@ fn main() {
         let (w, h) = (src.width(), src.height());
         // The horizontal gutters of some sheets are slightly above centre.
         let ys = match key {
-            "gemini" => [0, 409, 799, h],
-            "grok" => [0, 418, 825, h],
             "mint" | "maple" | "nova" => [0, 416, 834, h],
             _ => [0, h / 3, 2 * h / 3, h],
         };
@@ -34,16 +32,6 @@ fn main() {
                     .crop_imm(x[0], y[0], x[1] - x[0], y[1] - y[0])
                     .resize(TILE, TILE, FilterType::Triangle)
                     .into_rgba8();
-                // The faint studio light around the plush doll shows up as
-                // a rectangle on dark desktops. Feather just the lowest alpha
-                // values, preserving the highlights and translucent bubbles.
-                if key == "deepseek" {
-                    for p in tile.pixels_mut() {
-                        if p[3] < 64 {
-                            p[3] = p[3].saturating_sub(32) * 2;
-                        }
-                    }
-                }
                 // A soft oval crop keeps the ends of long hair inside the
                 // portrait, even where it meets the neighbouring tile.
                 if matches!(key, "mint" | "nova" | "lyra" | "tide" | "kite" | "maple") {
