@@ -28,11 +28,13 @@
 
 ![六组二次元和玩偶对照及候选条](previews/looks-pairs.png)
 
+![星航少年、薄荷垂耳兔、云朵双星、海星小汐、折纸小狐和卷毛画师](previews/looks-plush.gif)
+
 ![星燃挥旗、澜汐听海螺、小棉芯玩拼图，随后比心](previews/looks-show.gif)
 
 [二次元角色的三连动作](previews/looks-cast.png) · [玩偶的三连动作](previews/looks-ai.png) · [其他六套换装](previews/looks-costumes.png)
 
-这组透明插画用 image_gen 为本项目生成。二次元角色采用不同的脸型、发色和眼神，玩偶保留陶陶的圆脸和趴在状态条上的姿势。设计时参考了 [Live2D 示例](https://www.live2d.com/en/learn/sample/)中的表情呈现和 [BongoCat 社区图库](https://github.com/ayangweb/Awesome-BongoCat)里的桌面互动构图。仓库没有打包这些网站的模型或图片。
+这组透明插画用 image_gen 为本项目生成。二次元角色采用不同的脸型、发色和眼神。六位毛绒角色用垂耳、挑染短发、双色发髻、海浪卷发、狐耳和针织卷发区分轮廓。原版陶陶和六套换装保留橘发与圆脸。设计时参考了 [Live2D 示例](https://www.live2d.com/en/learn/sample/)中的表情呈现和 [BongoCat 社区图库](https://github.com/ayangweb/Awesome-BongoCat)里的桌面互动构图。仓库没有打包这些网站的模型或图片。
 
 `mascot/taotao-<名称>-v1.png` 每张含 3 行 3 列。第一行是平视、闭眼、读书，第二行是挥手、比心、打盹，第三行是三个专属动作。`crates/pack-looks.rs` 构建时逐格打包成 240 × 240 像素的帧。`crates/native-tip/src/looks.rs` 维护持久化编号、菜单名称和姿势映射。桌面和候选条共用同一份定义，各进程只在选中对应形象时解码，后续复用缓存。
 
@@ -43,6 +45,7 @@ foreach ($group in 'pairs', 'cast', 'ai', 'costumes') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.png" $group
 }
 cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- assets/previews/looks-show.gif show
+cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- assets/previews/looks-plush.gif plush
 ```
 
 ### 素纸与墨夜预览
