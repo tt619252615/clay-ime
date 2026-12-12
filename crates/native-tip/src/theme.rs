@@ -1,10 +1,30 @@
 //! Shared by the TIP, its preview, and the desktop mascot. Read the desktop
 //! choice on the existing theme check, without writing to settings.json.
-use super::{settings, skin::Theme, wide};
+use super::{
+    settings,
+    skin::{Look, Theme, LOOKS},
+    wide,
+};
 use windows_sys::Win32::System::Registry::*;
 
 pub const STATE_KEY: &str = "Software\\ClayIME\\DesktopMascot";
 pub const THEME_VALUE: &str = "Theme";
+pub const LOOK_VALUE: &str = "MascotLook";
+
+fn resolve_look(id: Option<u32>, setting: Option<&str>) -> Look {
+    LOOKS
+        .iter()
+        .find(|(look, _, _)| Some(*look as u32) == id)
+        .or_else(|| LOOKS.iter().find(|(_, name, _)| Some(*name) == setting))
+        .map_or(Look::Classic, |entry| entry.0)
+}
+
+pub fn current_look() -> Look {
+    resolve_look(
+        read_value(LOOK_VALUE),
+        settings().and_then(|s| s["mascot_look"].as_str()),
+    )
+}
 // Persisted ids. Zero returns control to the process's settings.json.
 pub const CHOICES: [(u32, &str, Option<&str>); 4] = [
     (0, "使用配置文件（默认）", None),
@@ -79,6 +99,16 @@ pub fn current() -> Theme {
 mod tests {
     use super::*;
 
+    #[test]
+    fn menu_look_can_be_reset_independently_from_theme() {
+        for (look, key, _) in LOOKS {
+            assert_eq!(resolve_look(Some(look as u32), Some("panda")), look);
+            assert_eq!(resolve_look(Some(0), Some(key)), look);
+            assert_eq!(resolve_look(None, Some(key)), look);
+        }
+        assert_eq!(resolve_look(Some(99), Some("cat")), Look::Cat);
+        assert_eq!(resolve_look(None, Some("unknown")), Look::Classic);
+    }
     #[test]
     fn missing_reset_and_unknown_choices_leave_settings_in_control() {
         for id in [None, Some(0), Some(99)] {

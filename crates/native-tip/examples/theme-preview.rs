@@ -13,6 +13,7 @@ mod skin;
 use gdi::Gdi;
 use image::{imageops::overlay, Rgba, RgbaImage};
 use skin::{Canvas, Mood, Theme};
+use skin::{Look, TextRaster, LOOKS};
 
 const PAPER_BG: Rgba<u8> = Rgba([236, 232, 223, 255]);
 const INK_BG: Rgba<u8> = Rgba([24, 24, 22, 255]);
@@ -23,21 +24,29 @@ fn place(sheet: &mut RgbaImage, canvas: Canvas, x: i64, bottom: i64) {
     overlay(sheet, &pixels, x, bottom - canvas.height as i64);
 }
 
-fn animate(path: &str) -> image::ImageResult<()> {
+fn animate(path: &str, story: bool) -> image::ImageResult<()> {
     use image::{
         codecs::gif::{GifEncoder, Repeat},
         Delay, Frame,
     };
     use std::time::{Duration, Instant};
 
-    skin::sprite(Mood::Success);
-    skin::sprite(Mood::SuccessWave);
-    let mut left = pet::preview_pet("paper", 1.5);
-    let mut right = pet::preview_pet("ink", 1.5);
-    let mut backdrop = RgbaImage::from_pixel(640, 200, PAPER_BG);
+    let mut actors = vec![pet::preview_pet("paper", 1.5), pet::preview_pet("ink", 1.5)];
+    if story {
+        actors.push(pet::preview_pet("paper", 1.5));
+        for (pet, look) in actors.iter_mut().zip([Look::Nova, Look::Tide, Look::Minto]) {
+            assert!(look.load_sheet());
+            pet.set_look(look);
+        }
+    } else {
+        skin::sprite(Mood::Success);
+        skin::sprite(Mood::SuccessWave);
+    }
+    let height = if story { 236 } else { 200 };
+    let mut backdrop = RgbaImage::from_pixel(320 * actors.len() as u32, height, PAPER_BG);
     overlay(
         &mut backdrop,
-        &RgbaImage::from_pixel(320, 200, INK_BG),
+        &RgbaImage::from_pixel(320, height, INK_BG),
         320,
         0,
     );
@@ -45,25 +54,43 @@ fn animate(path: &str) -> image::ImageResult<()> {
     // quantisation cannot change the gaps between pats.
     let mut frames = Vec::new();
     let start = Instant::now();
+    let delay = if story { 90 } else { 50 };
     for i in 0..76 {
-        std::thread::sleep(Duration::from_millis(i * 50).saturating_sub(start.elapsed()));
-        match i {
-            4 => {
-                left.greet();
-                right.play(pet::Antic::Bubbles);
+        std::thread::sleep(Duration::from_millis(i * delay).saturating_sub(start.elapsed()));
+        if story {
+            for pet in &mut actors {
+                match i {
+                    5 => pet.play(pet.signature()),
+                    54 => pet.play(pet::Antic::Heart),
+                    _ => {}
+                }
+                pet.tick();
             }
-            24 | 48 => left.greet(),
-            60 => right.play(pet::Antic::Land),
-            _ => {}
+        } else {
+            match i {
+                4 => {
+                    actors[0].greet();
+                    actors[1].play(pet::Antic::Bubbles);
+                }
+                24 | 48 => actors[0].greet(),
+                60 => actors[1].play(pet::Antic::Land),
+                _ => {}
+            }
         }
         let mut frame = backdrop.clone();
-        place(&mut frame, left.paint(&mut Gdi), 16, 176);
-        place(&mut frame, right.paint(&mut Gdi), 336, 176);
+        for (index, pet) in actors.iter_mut().enumerate() {
+            place(
+                &mut frame,
+                pet.paint(&mut Gdi),
+                16 + 320 * index as i64,
+                height as i64 - 24,
+            );
+        }
         frames.push(Frame::from_parts(
             frame,
             0,
             0,
-            Delay::from_numer_denom_ms(50, 1),
+            Delay::from_numer_denom_ms(delay as u32, 1),
         ));
     }
     let mut gif =
@@ -72,13 +99,114 @@ fn animate(path: &str) -> image::ImageResult<()> {
     gif.encode_frames(frames)
 }
 
+// One row per character. Render three stages at the same scale as the
+// desktop menu's large setting at 150% DPI, with real labels and badges.
+fn gallery(path: &str, looks: &[(Look, &str, &str)]) -> image::ImageResult<()> {
+    let mut sheet = RgbaImage::from_pixel(1650, 300 * looks.len() as u32, PAPER_BG);
+    for (row, &(look, _, label)) in looks.iter().enumerate() {
+        assert!(look.load_sheet());
+        let dark = row % 2 == 1;
+        let mut band = RgbaImage::from_pixel(1650, 300, if dark { INK_BG } else { PAPER_BG });
+        let theme = if dark { Theme::Ink } else { Theme::Paper };
+        let mut pet = pet::Pet::new(true, 7);
+        pet.set_look(look);
+        pet.scale = 2.25;
+        pet.theme = theme;
+        let mut caption = Canvas::new(316, 150);
+        let (name, title) = label.split_once(" · ").unwrap_or((label, ""));
+        Gdi.draw(
+            &mut caption,
+            name,
+            [35, 16, 315, 78],
+            41,
+            theme.palette().ink,
+            true,
+            false,
+        );
+        Gdi.draw(
+            &mut caption,
+            title,
+            [36, 78, 315, 140],
+            28,
+            theme.palette().accent,
+            false,
+            false,
+        );
+        place(&mut band, caption, 10, 225);
+        let tricks = pet.tricks();
+        for (slot, &(antic, _)) in tricks[tricks.len() - 3..].iter().enumerate() {
+            pet.play(antic);
+            place(&mut band, pet.paint(&mut Gdi), 305 + 445 * slot as i64, 291);
+        }
+        overlay(&mut sheet, &band, 0, row as i64 * 300);
+    }
+    sheet.save(path)
+}
+
+// Pairs use the actual idle sprites, including their alpha on both backgrounds.
+fn pairs(path: &str) -> image::ImageResult<()> {
+    const HEIGHT: u32 = 484;
+    let mut sheet = RgbaImage::from_pixel(1200, 2 * HEIGHT, PAPER_BG);
+    for (i, (anime, doll)) in LOOKS[13..19].iter().zip(&LOOKS[7..13]).enumerate() {
+        let dark = i % 2 == 1;
+        let mut card = RgbaImage::from_pixel(400, HEIGHT, if dark { INK_BG } else { PAPER_BG });
+        let theme = if dark { Theme::Ink } else { Theme::Paper };
+        let mut caption = Canvas::new(400, 70);
+        Gdi.draw(
+            &mut caption,
+            anime.2,
+            [0, 8, 400, 70],
+            26,
+            theme.palette().ink,
+            true,
+            true,
+        );
+        place(&mut card, caption, 0, 76);
+        for (look, x) in [(anime.0, 8), (doll.0, 204)] {
+            assert!(look.load_sheet());
+            let tile = look.ready(Mood::Peek).unwrap();
+            let img =
+                image::imageops::resize(tile, 188, 188, image::imageops::FilterType::Lanczos3);
+            overlay(&mut card, &img, x, 84);
+        }
+        let mut strip = skin::preview_skin("candidate", 1.);
+        strip.set_look(anime.0);
+        strip.theme = theme;
+        let (w, _) = strip.layout(&mut Gdi, 396);
+        place(
+            &mut card,
+            strip.paint(&mut Gdi),
+            ((400 - w) / 2).into(),
+            i64::from(HEIGHT) - 12,
+        );
+        overlay(
+            &mut sheet,
+            &card,
+            400 * (i % 3) as i64,
+            i64::from(HEIGHT) * (i / 3) as i64,
+        );
+    }
+    sheet.save(path)
+}
+
 fn main() -> image::ImageResult<()> {
     let path = std::env::args().nth(1).expect("output PNG or GIF path");
+    if let Some(group) = std::env::args().nth(2) {
+        let group = match group.as_str() {
+            "show" => return animate(&path, true),
+            "pairs" => return pairs(&path),
+            "costumes" => &LOOKS[1..7],
+            "ai" => &LOOKS[7..13],
+            "cast" => &LOOKS[13..19],
+            _ => panic!("specify costumes, ai, cast, pairs, or show"),
+        };
+        return gallery(&path, group);
+    }
     for mood in [Mood::Peek, Mood::Blink] {
         skin::sprite(mood);
     }
     if path.ends_with(".gif") {
-        return animate(&path);
+        return animate(&path, false);
     }
     let mut sheet = RgbaImage::new(1240, 760);
     for (row, theme, action, background) in [

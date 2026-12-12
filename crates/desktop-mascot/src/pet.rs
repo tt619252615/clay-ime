@@ -13,8 +13,8 @@
 //! main.rs owns the window. Pixels are premultiplied BGRA.
 use super::protocol::{Activity, Nudge};
 use super::skin::{
-    sprite_ready, wave_mix, Canvas, InputMode, Mood, Motion, Palette, Reaction, TextRaster, Theme,
-    CHIP_PX, HINT_PX,
+    wave_mix, Canvas, InputMode, Look, Mood, Motion, Palette, Reaction, TextRaster, Theme, CHIP_PX,
+    HINT_PX,
 };
 use image::{imageops::FilterType, RgbaImage};
 use std::time::{Duration, Instant};
@@ -61,12 +61,20 @@ pub enum Antic {
     Hum,
     Heart,
     Bubbles,
+    Dance,
+    Read,
+    Stars,
+    Nuzzle,
+    Story,
+    Intro,
+    Action,
+    Finale,
     Land,
     Stretch,
     Nap,
 }
 impl Antic {
-    const AWAKE: [Antic; 8] = [
+    const AWAKE: [Antic; 12] = [
         Antic::Wave,
         Antic::Hop,
         Antic::Sway,
@@ -75,7 +83,12 @@ impl Antic {
         Antic::Hum,
         Antic::Bubbles,
         Antic::Stretch,
+        Antic::Heart,
+        Antic::Dance,
+        Antic::Read,
+        Antic::Stars,
     ];
+    const COSTUME: [Antic; 4] = [Antic::Story, Antic::Intro, Antic::Action, Antic::Finale];
     fn seconds(self) -> f32 {
         match self {
             Antic::Wave => 1.6,
@@ -86,6 +99,12 @@ impl Antic {
             Antic::Hum => 3.4,
             Antic::Heart => 1.5,
             Antic::Bubbles => 2.8,
+            Antic::Dance => 3.2,
+            Antic::Read => 4.0,
+            Antic::Stars => 2.6,
+            Antic::Nuzzle => 1.4,
+            Antic::Story => 4.2,
+            Antic::Intro | Antic::Action | Antic::Finale => 2.5,
             Antic::Land => 0.6,
             Antic::Stretch => 1.4,
             Antic::Nap => 45.0,
@@ -118,6 +137,9 @@ pub enum PetHit {
 pub struct Pet {
     pub scale: f32,
     pub theme: Theme,
+    look: Look,
+    idle_bag: Vec<Antic>,
+    hover_since: Option<Instant>,
     pub animations: bool,
     /// Chinese or English badge.
     pub mode: InputMode,
@@ -148,6 +170,9 @@ impl Pet {
         Self {
             scale: 1.0,
             theme: Theme::Light,
+            look: Look::Classic,
+            idle_bag: Vec::new(),
+            hover_since: None,
             animations,
             mode: InputMode::Chinese,
             collapsed: false,
@@ -181,6 +206,62 @@ impl Pet {
     }
 
     // ------------------------------------------------------------ state
+    pub fn look(&self) -> Look {
+        self.look
+    }
+    pub fn set_look(&mut self, look: Look) {
+        if self.look != look {
+            self.look = look;
+            self.sprites.clear();
+            self.idle_bag.clear();
+            self.touch();
+        }
+    }
+    pub fn signature(&self) -> Antic {
+        if self.look == Look::Classic {
+            Antic::Dance
+        } else {
+            Antic::Story
+        }
+    }
+    pub fn tricks(&self) -> Vec<(Antic, &'static str)> {
+        let mut actions = vec![
+            (Antic::Wave, "挥挥手"),
+            (Antic::Heart, "比心"),
+            (Antic::Bubbles, "吹泡泡"),
+            (Antic::Hum, "哼首歌"),
+            (Antic::Hop, "蹦一蹦"),
+            (Antic::Dance, "跳一支舞"),
+            (Antic::Stars, "追流星"),
+            (Antic::Read, "看会儿书"),
+            (Antic::Stretch, "伸懒腰"),
+            (Antic::Nap, "打个盹"),
+        ];
+        let labels = match self.look {
+            Look::Classic => return actions,
+            Look::Cat => ["捂眼睛", "亮爪爪", "抱小猫"],
+            Look::Star => ["望远镜寻星", "挥魔杖", "捧星星"],
+            Look::Peach => ["掩扇偷看", "品茶", "吹笛子"],
+            Look::Dj => ["戴耳机听歌", "拿麦开唱", "双手比耶"],
+            Look::Cake => ["搅拌奶油", "端出小蛋糕", "偷吃一口"],
+            Look::Panda => ["躲在竹叶后", "举起小熊猫", "抱熊猫入睡"],
+            Look::Gpt => ["画小伙伴", "折纸飞机", "抱机器人"],
+            Look::Mint => ["画机器人", "展示小助手", "贴贴机器人"],
+            Look::Minto => ["玩拼图", "举起小机器人", "贴贴机器人"],
+            Look::Grok | Look::Nova => ["挥发车旗", "发射火箭", "捧起星球"],
+            Look::Gemini | Look::Lyra => ["看水晶球", "召唤双星", "抱星星玩偶"],
+            Look::DeepSeek | Look::Tide => ["听海螺", "吹海洋泡泡", "抱小蓝鲸"],
+            Look::Qwen | Look::Kite => ["折彩纸", "放飞纸鹤", "指尖停蝶"],
+            Look::Claude | Look::Maple => ["画速写", "展示向日葵", "喝热可可"],
+        };
+        actions.push((Antic::Story, "专属三连动作"));
+        actions.extend(
+            [Antic::Intro, Antic::Action, Antic::Finale]
+                .into_iter()
+                .zip(labels),
+        );
+        actions
+    }
     pub fn set_mode(&mut self, english: bool) {
         let mode = if english {
             InputMode::English
@@ -213,6 +294,7 @@ impl Pet {
     /// from a nap).
     fn touch(&mut self) {
         let now = Instant::now();
+        self.hover_since = None;
         self.poked = now;
         self.antic = None;
         self.reply = None;
@@ -278,7 +360,14 @@ impl Pet {
         let (antic, line) = match count {
             1 => (Antic::Wave, "嗨～"),
             2 => (Antic::Heart, "比心！"),
-            _ => (Antic::Wave, "好耶！"),
+            _ => (
+                if self.look == Look::Classic {
+                    Antic::Wave
+                } else {
+                    Antic::Action
+                },
+                "好耶！",
+            ),
         };
         self.play(antic);
         self.pats = (count % 3, now);
@@ -309,6 +398,18 @@ impl Pet {
     /// Advance her idle life; call before painting.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if self
+            .hover_since
+            .is_some_and(|at| at.elapsed().as_millis() >= 750)
+        {
+            self.hover_since = None;
+            if self.hovered == Some(PetHit::Sprite)
+                && self.activity() == Activity::Idle
+                && (self.antic.is_none() || self.dozing())
+            {
+                self.play(Antic::Nuzzle);
+            }
+        }
         if let Some((antic, at)) = self.antic {
             if at.elapsed().as_secs_f32() >= antic.seconds() {
                 self.antic = None;
@@ -341,16 +442,24 @@ impl Pet {
             return;
         }
         let idle = self.poked.elapsed().as_secs_f32();
-        let antic = if idle > NAP_AFTER && self.random() % 3 == 0 {
-            Antic::Nap
-        } else {
-            loop {
-                let pick = Antic::AWAKE[(self.random() % Antic::AWAKE.len() as u64) as usize];
-                if Some(pick) != self.last_antic {
-                    break pick;
+        let antic =
+            if idle > NAP_AFTER && self.last_antic != Some(Antic::Nap) && self.random() % 3 == 0 {
+                Antic::Nap
+            } else {
+                // Draw without replacement. Give each trick one turn before
+                // starting the next round, including the look-specific poses.
+                if self.idle_bag.is_empty() {
+                    self.idle_bag.extend(Antic::AWAKE);
+                    if self.look != Look::Classic {
+                        self.idle_bag.extend(Antic::COSTUME);
+                    }
                 }
-            }
-        };
+                let mut i = self.random() as usize % self.idle_bag.len();
+                if Some(self.idle_bag[i]) == self.last_antic {
+                    i = (i + 1) % self.idle_bag.len();
+                }
+                self.idle_bag.swap_remove(i)
+            };
         self.antic = Some((antic, now));
     }
 
@@ -361,6 +470,16 @@ impl Pet {
             return 0.0;
         }
         let antic = match self.antic() {
+            Some((Antic::Dance, t)) => (t * std::f32::consts::PI / 0.4).sin().abs() * 4.5,
+            Some((Antic::Read, t)) => -1.5 * (t * 3.1).sin().abs(),
+            Some((Antic::Story, t)) => {
+                // Dip into the reveal, then spring up with the prop.
+                if t < 1.15 {
+                    -2.2 * (t / 1.15 * std::f32::consts::PI).sin()
+                } else {
+                    5.0 * (((t - 1.15) / 0.55).min(1.0) * std::f32::consts::PI).sin()
+                }
+            }
             Some((Antic::Hop, t)) => (t / 0.45 * std::f32::consts::PI).sin().abs() * 5.2,
             Some((Antic::Land, t)) => {
                 // A soft landing followed by a smaller rebound.
@@ -373,6 +492,17 @@ impl Pet {
     /// Lean (shear, see Canvas::figure): she rocks from where she sits.
     fn lean(&self) -> f32 {
         let antic = match self.antic() {
+            Some((Antic::Dance, t)) => 0.075 * (t * std::f32::consts::TAU / 0.8).sin(),
+            Some((Antic::Nuzzle, t)) => -0.09 * (t * std::f32::consts::PI / 1.4).sin(),
+            Some((Antic::Stars, t)) => -0.08 * (t * std::f32::consts::PI / 2.6).sin(),
+            Some((Antic::Story | Antic::Intro | Antic::Action | Antic::Finale, t)) => {
+                let freq = match self.look {
+                    Look::Dj | Look::Cake => 9.0,
+                    Look::Panda | Look::Peach => 2.8,
+                    _ => 4.5,
+                };
+                0.035 * (t * freq).sin()
+            }
             Some((Antic::Sway, t)) => {
                 let envelope = (t / Antic::Sway.seconds() * std::f32::consts::PI).sin();
                 (t * std::f32::consts::TAU / 1.2).sin() * 0.06 * envelope
@@ -461,6 +591,7 @@ impl Pet {
             self.mode == InputMode::English,
             self.collapsed,
             self.theme,
+            self.look,
             self.scale.to_bits(),
             self.sprites_ready(),
             self.antic().map(|(antic, _)| antic),
@@ -480,7 +611,7 @@ impl Pet {
         h.finish()
     }
     fn sprites_ready(&self) -> bool {
-        sprite_ready(Mood::Peek).is_some()
+        self.look.ready(Mood::Peek).is_some()
     }
     fn frame_mood(&self) -> Mood {
         match self.activity() {
@@ -489,18 +620,46 @@ impl Pet {
             _ => (),
         }
         match self.antic() {
+            Some((Antic::Story, t)) => Self::story_mood(t),
+            Some((Antic::Intro, _)) => Mood::Intro,
+            Some((Antic::Action, _)) => Mood::Action,
+            Some((Antic::Finale, _)) => Mood::Finale,
+            Some((Antic::Read, _)) => Mood::Thinking,
+            Some((Antic::Dance, t)) => match (t / 0.4) as u32 % 4 {
+                0 | 2 => Mood::Success,
+                1 => Mood::Blink,
+                _ => Mood::Heart,
+            },
+            Some((Antic::Nuzzle, t)) if t < 0.85 => Mood::Blink,
+            Some((Antic::Nap, _)) if self.look != Look::Classic => Mood::Nap,
+            Some((Antic::Heart, _)) if self.look != Look::Classic => Mood::Heart,
+            Some((Antic::Bubbles, _)) if matches!(self.look, Look::DeepSeek | Look::Tide) => {
+                Mood::Action
+            }
+            Some((Antic::Hum, _)) if self.look == Look::Dj => Mood::Action,
+            Some((Antic::Hum, _)) if self.look == Look::Peach => Mood::Finale,
             Some((Antic::Wave, _)) => Mood::Success,
             Some((Antic::Think, _)) => Mood::Thinking,
             Some((Antic::Heart, t)) if t < 0.75 => Mood::Blink,
             Some((Antic::Land, t)) if t < 0.14 => Mood::Blink,
             Some((Antic::Hum | Antic::Stretch | Antic::Nap, _)) => Mood::Blink,
             _ if self.motion.wincing() => Mood::Blink,
+            _ if self.look != Look::Classic && self.motion.celebrating() => Mood::Heart,
             _ if self.animations
                 && (self.poked.elapsed().as_secs_f32() % BLINK_PERIOD) > BLINK_PERIOD - 0.14 =>
             {
                 Mood::Blink
             }
             _ => Mood::Peek,
+        }
+    }
+    fn story_mood(seconds: f32) -> Mood {
+        if seconds < 1.15 {
+            Mood::Intro
+        } else if seconds < 2.55 {
+            Mood::Action
+        } else {
+            Mood::Finale
         }
     }
     /// One short line on the plate. Never contains typed text.
@@ -514,7 +673,14 @@ impl Pet {
         match self.hovered {
             Some(PetHit::Badge) => return "切换中/英".into(),
             Some(PetHit::Collapse) => return "收起".into(),
-            Some(PetHit::Sprite) if self.can_play() => return "拍拍陶陶".into(),
+            Some(PetHit::Sprite) if self.can_play() => {
+                return if self.look == Look::Classic {
+                    "拍拍陶陶"
+                } else {
+                    "长按互动"
+                }
+                .into();
+            }
             Some(PetHit::Plate) => return "拖动移动".into(),
             _ => (),
         }
@@ -552,8 +718,22 @@ impl Pet {
     fn sprite_w(&self) -> u32 {
         self.p(SPRITE_W).round().max(1.0) as u32
     }
+    fn aspect(&self) -> f32 {
+        if self.look == Look::Classic {
+            SPRITE_ASPECT
+        } else {
+            1.0
+        }
+    }
+    fn rest(&self) -> f32 {
+        if self.look.portrait() {
+            0.11
+        } else {
+            SPRITE_REST
+        }
+    }
     fn plate(&self) -> [f32; 4] {
-        let top = self.p(MARGIN + BUBBLE_H + SPRITE_W * SPRITE_ASPECT * (1.0 - SPRITE_REST));
+        let top = self.p(MARGIN + BUBBLE_H + SPRITE_W * self.aspect() * (1.0 - self.rest()));
         [
             self.p(MARGIN),
             top.round(),
@@ -577,9 +757,10 @@ impl Pet {
     fn sprite_box(&self) -> [f32; 4] {
         let [_, t, r, _] = self.plate();
         let width = self.sprite_w() as f32;
-        let height = width * SPRITE_ASPECT;
-        let left = (r - width - self.p(4.0)).round();
-        [left, t + height * SPRITE_REST - height, width, height]
+        let height = width * self.aspect();
+        let inset = if self.look.portrait() { 11.0 } else { 4.0 };
+        let left = (r - width - self.p(inset)).round();
+        [left, t + height * self.rest() - height, width, height]
     }
     /// Right end of the status text: just left of her hands.
     fn text_right(&self) -> f32 {
@@ -623,6 +804,9 @@ impl Pet {
     pub fn set_hover(&mut self, hit: PetHit) -> bool {
         let hovered = (hit != PetHit::Outside).then_some(hit);
         let changed = hovered != self.hovered;
+        if changed {
+            self.hover_since = (hit == PetHit::Sprite && self.can_play()).then(Instant::now);
+        }
         self.hovered = hovered;
         changed
     }
@@ -637,7 +821,7 @@ impl Pet {
             return Some(index);
         }
         // Never wait for the background decoder on the UI thread.
-        let original = sprite_ready(mood)?;
+        let original = self.look.ready(mood)?;
         let height = (original.height() as f32 * width as f32 / original.width() as f32)
             .round()
             .max(1.0) as u32;
@@ -658,6 +842,11 @@ impl Pet {
         let mut canvas = Canvas::new(width, height);
         if self.collapsed {
             self.paint_avatar(raster, &mut canvas);
+        } else if self.look.portrait() {
+            // The straight cut at the shoulders belongs behind the plate.
+            self.paint_sprite(&mut canvas);
+            self.paint_plate(raster, &mut canvas);
+            self.paint_bubble(raster, &mut canvas);
         } else {
             self.paint_plate(raster, &mut canvas);
             self.paint_sprite(&mut canvas);
@@ -804,7 +993,9 @@ impl Pet {
     fn paint_sprite(&mut self, canvas: &mut Canvas) {
         let mood = self.frame_mood();
         let width = self.sprite_w();
-        let wave = self.wave_amount().filter(|mix| *mix > 0.0);
+        let wave = self
+            .wave_amount()
+            .filter(|mix| *mix > 0.0 && self.look == Look::Classic);
         let wave_index = wave.and_then(|_| self.scaled(Mood::SuccessWave, width));
         let Some(index) = self.scaled(mood, width) else {
             return;
@@ -812,7 +1003,7 @@ impl Pet {
         let [left, _, _, _] = self.sprite_box();
         let [_, plate_top, _, _] = self.plate();
         let image = &self.sprites[index].2;
-        let bottom = plate_top + image.height() as f32 * SPRITE_REST - self.p(self.hop());
+        let bottom = plate_top + image.height() as f32 * self.rest() - self.p(self.hop());
         let other = wave_index.map(|i| (&self.sprites[i].2, wave.unwrap_or(0.0)));
         canvas.figure(
             image,
@@ -901,9 +1092,28 @@ impl Pet {
                     if lit { 1.0 } else { 0.35 },
                 );
             }
-        } else if let Some((Antic::Heart, t)) = antic {
+        } else if let Some((Antic::Stars, t)) = antic {
+            // A point of light arcs over her head with a fading trail.
+            for i in (0..5).rev() {
+                let u = (t - i as f32 * 0.075) / 2.3;
+                if !(0.0..1.0).contains(&u) {
+                    continue;
+                }
+                let intensity = 1.0 - i as f32 * 0.18;
+                let x = anchor_x - self.p(78.0 - u * 69.0);
+                let y = anchor_y + self.p(12.0 - (u * std::f32::consts::PI).sin() * 30.0);
+                canvas.sparkle(
+                    x,
+                    y,
+                    self.p(7.5 * intensity),
+                    c.accent,
+                    c.paper,
+                    intensity * (u * 8.0).min(1.0) * ((1.0 - u) * 8.0).min(1.0),
+                );
+            }
+        } else if let Some((action @ (Antic::Heart | Antic::Nuzzle), t)) = antic {
             // The heart floats up and left, clear of the collapse control.
-            let u = t / Antic::Heart.seconds();
+            let u = t / action.seconds();
             let alpha = (u * 7.0).min(1.0) * ((1.0 - u) * 5.0).min(1.0);
             let x = anchor_x - self.p(18.0 + 11.0 * u);
             let y = anchor_y + self.p(10.0 - 25.0 * u);
@@ -939,7 +1149,7 @@ impl Pet {
                     alpha,
                 );
             }
-        } else if let Some((Antic::Hum, t)) = antic {
+        } else if let Some((Antic::Hum | Antic::Dance, t)) = antic {
             for i in 0..2 {
                 let phase = ((t * 0.6 + i as f32 * 0.5) % 1.0).abs();
                 let x = anchor_x - self.p(10.0 + 10.0 * i as f32) - self.p(4.0) * phase;
@@ -1060,8 +1270,13 @@ impl Pet {
             let lift = self.p(self.hop()) * 0.4;
             let image = &self.sprites[index].2;
             // Face centre of the frames, as a share of the frame size.
-            let left = cx - image.width() as f32 * 0.47;
-            let top = cy - image.height() as f32 * 0.44 - lift;
+            let (fx, fy) = if self.look == Look::Classic {
+                (0.47, 0.44)
+            } else {
+                (0.5, 0.55)
+            };
+            let left = cx - image.width() as f32 * fx;
+            let top = cy - image.height() as f32 * fy - lift;
             let inner = radius - self.p(1.5);
             for (x, y, p) in image.enumerate_pixels() {
                 if p[3] == 0 {
@@ -1269,6 +1484,53 @@ mod tests {
         pet.set_mode(true);
         assert!(pet.motion.glance().is_some(), "she glances at the badge");
         assert_eq!(pet.status(), "英文输入");
+    }
+    #[test]
+    fn custom_idle_round_visits_each_action_once_and_resets_on_change() {
+        let mut pet = Pet::new(true, 19);
+        pet.set_look(Look::Tide);
+        let mut expected = Antic::AWAKE.to_vec();
+        expected.extend(Antic::COSTUME);
+        while !expected.is_empty() {
+            pet.next_antic = Instant::now();
+            pet.tick();
+            let action = pet.antic.take().unwrap().0;
+            let index = expected
+                .iter()
+                .position(|a| *a == action)
+                .expect("duplicate");
+            expected.swap_remove(index);
+            pet.last_antic = Some(action);
+        }
+        pet.next_antic = Instant::now();
+        pet.tick();
+        assert_ne!(pet.antic().unwrap().0, pet.last_antic.unwrap());
+        pet.set_look(Look::Classic);
+        assert!(pet.antic.is_none() && pet.idle_bag.is_empty());
+        assert_eq!(pet.tricks().len(), 10);
+    }
+    #[test]
+    fn story_hover_and_triple_pat_yield_to_typing() {
+        let mut pet = Pet::new(true, 8);
+        pet.set_look(Look::Nova);
+        assert_eq!(pet.tricks().len(), 14);
+        pet.set_hover(PetHit::Sprite);
+        pet.hover_since = Some(Instant::now() - Duration::from_secs(1));
+        pet.tick();
+        assert_eq!(pet.antic().unwrap().0, Antic::Nuzzle);
+        pet.play(pet.signature());
+        assert_eq!(pet.frame_mood(), Mood::Intro);
+        assert_eq!(Pet::story_mood(1.2), Mood::Action);
+        assert_eq!(Pet::story_mood(2.6), Mood::Finale);
+        for mood in [Mood::Success, Mood::Heart, Mood::Action] {
+            pet.greet();
+            assert_eq!(pet.frame_mood(), mood);
+        }
+        pet.nudge(Nudge::Key);
+        assert!(pet.antic().is_none());
+        pet.set_animations(false);
+        pet.play(pet.signature());
+        assert!(pet.antic().is_none());
     }
     #[test]
     fn idle_actions_keep_the_mode_line_and_come_rarely() {

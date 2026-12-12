@@ -96,7 +96,10 @@ fn preferences() -> Preferences {
         }
     })
 }
-fn warm_assets() {
+fn warm_assets(look: skin::Look) {
+    if look.state().load(std::sync::atomic::Ordering::Acquire) != 0 {
+        return;
+    }
     // The decoder thread runs DLL code after its caller returns: pin the module.
     let mut module = std::ptr::null_mut();
     if unsafe {
@@ -107,10 +110,10 @@ fn warm_assets() {
         )
     } == 0
     {
-        skin::WARM_STATE.store(3, std::sync::atomic::Ordering::Release);
+        look.state().store(3, std::sync::atomic::Ordering::Release);
         return;
     }
-    skin::warm_sprites_in_background();
+    skin::warm_sprites_in_background(look);
 }
 
 struct Content {
@@ -140,10 +143,12 @@ pub struct CandidateUi {
 impl CandidateUi {
     pub fn new() -> Self {
         let prefs = preferences();
-        if prefs.mascot {
-            warm_assets();
-        }
         let mut skin = Skin::new(prefs);
+        if prefs.mascot {
+            let look = theme::current_look();
+            warm_assets(look);
+            skin.set_look(look);
+        }
         skin.direct_commit = settings()
             .and_then(|s| s["commit_on_select"].as_bool())
             .unwrap_or(false);
@@ -375,6 +380,11 @@ impl CandidateUi {
         {
             self.content.theme_checked = Some(Instant::now());
             self.content.skin.theme = theme::current();
+            if self.content.skin.prefs.mascot {
+                let look = theme::current_look();
+                warm_assets(look);
+                self.content.skin.set_look(look);
+            }
         }
         unsafe {
             if self.hwnd.is_null() {

@@ -46,13 +46,7 @@ use windows_sys::Win32::{
 const MUTEX: &str = "Local\\ClayIME.DesktopMascot";
 const MENU_THEME: usize = 20;
 const MENU_PLAY: usize = 30;
-const TRICKS: [(Antic, &str); 5] = [
-    (Antic::Wave, "挥挥手"),
-    (Antic::Heart, "比心"),
-    (Antic::Bubbles, "吹泡泡"),
-    (Antic::Hum, "哼首歌"),
-    (Antic::Hop, "蹦一蹦"),
-];
+const MENU_LOOK: usize = 60;
 const MENU_COLLAPSE: usize = 1;
 const MENU_QUIET: usize = 2;
 const MENU_EXIT: usize = 3;
@@ -139,6 +133,7 @@ fn write_value(name: &str, value: u32) {
 }
 
 struct Press {
+    since: Instant,
     hit: PetHit,
     cursor: POINT,
     /// Window bottom-right when the button went down.
@@ -202,13 +197,15 @@ fn main() {
                 return;
             }
         }
-        skin::warm_sprites_in_background();
+        let look = theme::current_look();
+        skin::warm_sprites_in_background(look);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1)
             ^ ((std::process::id() as u64) << 32);
         let mut pet = Pet::new(system_animations() && read_value("Quiet") != Some(1), seed);
+        pet.set_look(look);
         pet.collapsed = read_value("Collapsed").is_some_and(|v| v != 0);
         let app = Box::into_raw(Box::new(App {
             pet,
@@ -581,6 +578,12 @@ unsafe fn paint(app: &mut App, force: bool) {
     {
         app.theme_checked = Some(Instant::now());
         app.pet.theme = theme::current();
+        let look = theme::current_look();
+        if look != app.pet.look() {
+            skin::warm_sprites_in_background(look);
+            app.pet.set_look(look);
+            place(app);
+        }
     }
     let key = app.pet.frame_key();
     if !force && app.painted == Some(key) {
@@ -655,9 +658,46 @@ unsafe fn menu(app: &mut App) {
     let fullscreen_text = wide("全屏时也显示（看视频、玩游戏时不躲开）");
     let exit_text = wide("退出桌面陶陶（下次登录再出现）");
     AppendMenuW(menu, MF_STRING, MENU_COLLAPSE, collapse_text.as_ptr());
+    let looks = CreatePopupMenu();
+    if !looks.is_null() {
+        let chosen = read_value(theme::LOOK_VALUE).unwrap_or(0);
+        let check = |id| MF_STRING | if id == chosen { MF_CHECKED } else { 0 };
+        AppendMenuW(
+            looks,
+            check(0),
+            MENU_LOOK,
+            wide("使用配置文件（默认）").as_ptr(),
+        );
+        for (title, portrait) in [("二次元角色", true), ("陶陶玩偶", false)] {
+            let group = CreatePopupMenu();
+            if group.is_null() {
+                continue;
+            }
+            for &(look, _, label) in &skin::LOOKS {
+                if look.portrait() != portrait {
+                    continue;
+                }
+                if matches!(look, skin::Look::Gpt | skin::Look::Minto) {
+                    AppendMenuW(group, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                AppendMenuW(
+                    group,
+                    check(look as u32),
+                    MENU_LOOK + look as usize,
+                    wide(label).as_ptr(),
+                );
+            }
+            AppendMenuW(looks, MF_POPUP, group as usize, wide(title).as_ptr());
+        }
+        AppendMenuW(menu, MF_POPUP, looks as usize, wide("陶陶形象").as_ptr());
+    }
+    let tricks = app.pet.tricks();
     let play = CreatePopupMenu();
     if !play.is_null() {
-        for (i, (_, label)) in TRICKS.iter().enumerate() {
+        for (i, (action, label)) in tricks.iter().enumerate() {
+            if *action == Antic::Story {
+                AppendMenuW(play, MF_SEPARATOR, 0, std::ptr::null());
+            }
             AppendMenuW(play, MF_STRING, MENU_PLAY + i, wide(label).as_ptr());
         }
         AppendMenuW(
@@ -745,8 +785,13 @@ unsafe fn menu(app: &mut App) {
             write_value("Quiet", quiet as u32);
             paint(app, true);
         }
-        id if (MENU_PLAY..MENU_PLAY + TRICKS.len()).contains(&id) => {
-            app.pet.play(TRICKS[id - MENU_PLAY].0);
+        id if (MENU_LOOK..=MENU_LOOK + skin::LOOKS.len()).contains(&id) => {
+            write_value(theme::LOOK_VALUE, (id - MENU_LOOK) as u32);
+            app.theme_checked = None;
+            paint(app, true);
+        }
+        id if (MENU_PLAY..MENU_PLAY + tricks.len()).contains(&id) => {
+            app.pet.play(tricks[id - MENU_PLAY].0);
             paint(app, true);
             SetTimer(app.hwnd, 1, app.pet.tick_ms(), None);
         }
@@ -935,6 +980,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let mut cursor = POINT { x: 0, y: 0 };
             GetCursorPos(&mut cursor);
             app.pressed = Some(Press {
+                since: Instant::now(),
                 hit: app.pet.hit_test(x, y),
                 cursor,
                 origin: app.corner,
@@ -965,6 +1011,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 // The app in front does not use this input method.
                 PetHit::Badge => app.pet.greet(),
                 PetHit::Sprite if app.pet.collapsed => collapse(app, false),
+                PetHit::Sprite if press.since.elapsed().as_millis() >= 650 => {
+                    app.pet.play(app.pet.signature());
+                }
                 PetHit::Sprite => app.pet.greet(),
                 PetHit::Collapse => collapse(app, true),
                 _ => (),

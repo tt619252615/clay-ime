@@ -2,12 +2,12 @@
 //! mascot animation. No Win32 in this file: the window (candidate_ui.rs) supplies
 //! a GDI `TextRaster`, and the same paint path can be rendered off-Windows for
 //! visual review. Pixels are premultiplied BGRA.
+#[path = "looks.rs"]
+mod looks;
 use image::{imageops::FilterType, RgbaImage};
+pub use looks::{Look, LOOKS};
 use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        OnceLock,
-    },
+    sync::{atomic::Ordering, OnceLock},
     time::Instant,
 };
 
@@ -181,6 +181,7 @@ pub enum InputMode {
     English,
     Translate,
 }
+#[allow(dead_code)] // Some poses are only requested by desktop Taotao.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mood {
     Peek,
@@ -188,6 +189,12 @@ pub enum Mood {
     Thinking,
     Success,
     SuccessWave,
+    Heart,
+    Nap,
+    // The three beats of a look's signature routine.
+    Intro,
+    Action,
+    Finale,
 }
 #[derive(Clone, Copy)]
 pub struct Preferences {
@@ -389,6 +396,12 @@ impl Motion {
         self.live()
             .any(|(t, reaction, _)| reaction == Reaction::Erase && t < 0.18)
     }
+    /// A new keystroke immediately takes precedence over a pick or commit.
+    pub fn celebrating(&self) -> bool {
+        self.kicks.last().is_some_and(|(at, reaction, _)| {
+            matches!(reaction, Reaction::Pick | Reaction::Commit) && at.elapsed().as_millis() < 380
+        })
+    }
     /// Progress (0..1) of the latest glance, for desktop Taotao's badge ring.
     #[allow(dead_code)]
     pub fn glance(&self) -> Option<f32> {
@@ -460,8 +473,6 @@ static THINK: OnceLock<Option<RgbaImage>> = OnceLock::new();
 static BLINK: OnceLock<Option<RgbaImage>> = OnceLock::new();
 static SUCCESS: OnceLock<Option<RgbaImage>> = OnceLock::new();
 static WAVE: OnceLock<Option<RgbaImage>> = OnceLock::new();
-/// 0 = idle, 1 = decoding, 2 = ready, 3 = failed.
-pub static WARM_STATE: AtomicU8 = AtomicU8::new(0);
 fn sprite_cell(mood: Mood) -> &'static OnceLock<Option<RgbaImage>> {
     match mood {
         Mood::Peek => &PEEK,
@@ -469,6 +480,8 @@ fn sprite_cell(mood: Mood) -> &'static OnceLock<Option<RgbaImage>> {
         Mood::Thinking => &THINK,
         Mood::Success => &SUCCESS,
         Mood::SuccessWave => &WAVE,
+        Mood::Heart | Mood::Nap => &BLINK,
+        Mood::Intro | Mood::Action | Mood::Finale => &PEEK,
     }
 }
 fn sprite_bytes(mood: Mood) -> &'static [u8] {
@@ -478,6 +491,8 @@ fn sprite_bytes(mood: Mood) -> &'static [u8] {
         Mood::Thinking => include_bytes!("../../../assets/mascot/taotao-thinking-v1.png"),
         Mood::Success => include_bytes!("../../../assets/mascot/taotao-success-v1.png"),
         Mood::SuccessWave => include_bytes!("../../../assets/mascot/taotao-success-wave-v1.png"),
+        Mood::Heart | Mood::Nap => sprite_bytes(Mood::Blink),
+        Mood::Intro | Mood::Action | Mood::Finale => sprite_bytes(Mood::Peek),
     }
 }
 fn decode_sprite(mood: Mood) -> Result<RgbaImage, image::ImageError> {
@@ -542,12 +557,11 @@ fn ready_image(cell: &OnceLock<Option<RgbaImage>>) -> Option<&RgbaImage> {
 pub fn sprite_ready(mood: Mood) -> Option<&'static RgbaImage> {
     ready_image(sprite_cell(mood))
 }
-pub fn warmup_pending() -> bool {
-    WARM_STATE.load(Ordering::Acquire) == 1
-}
-/// Decode all frames on a background thread. The caller pins its module first.
-pub fn warm_sprites_in_background() {
-    if WARM_STATE
+/// Decode only the selected look. The caller pins its module first.
+/// Per look: 0 = idle, 1 = decoding, 2 = ready, 3 = failed.
+pub fn warm_sprites_in_background(look: Look) {
+    let state = look.state();
+    if state
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -555,8 +569,11 @@ pub fn warm_sprites_in_background() {
     }
     if std::thread::Builder::new()
         .name("taotao-sprite-warmup".into())
-        .spawn(|| {
+        .spawn(move || {
             let result = std::panic::catch_unwind(|| {
+                if look != Look::Classic {
+                    return look.load_sheet();
+                }
                 for mood in [
                     Mood::Peek,
                     Mood::Thinking,
@@ -564,14 +581,23 @@ pub fn warm_sprites_in_background() {
                     Mood::Blink,
                     Mood::SuccessWave,
                 ] {
-                    sprite_cell(mood).get_or_init(|| decode_sprite(mood).ok());
+                    if sprite_cell(mood)
+                        .get_or_init(|| decode_sprite(mood).ok())
+                        .is_none()
+                    {
+                        return false;
+                    }
                 }
+                true
             });
-            WARM_STATE.store(if result.is_ok() { 2 } else { 3 }, Ordering::Release);
+            state.store(
+                if matches!(result, Ok(true)) { 2 } else { 3 },
+                Ordering::Release,
+            );
         })
         .is_err()
     {
-        WARM_STATE.store(3, Ordering::Release);
+        state.store(3, Ordering::Release);
     }
 }
 
@@ -970,6 +996,7 @@ pub struct Skin {
     pub mode_hint: bool,
     pub error_hint: bool,
     pub theme: Theme,
+    look: Look,
     /// settings.json "commit_on_select": Space outputs Chinese at once instead
     /// of adding it to the draft.
     pub direct_commit: bool,
@@ -1004,6 +1031,7 @@ impl Skin {
             mode_hint: false,
             error_hint: false,
             theme: Theme::Light,
+            look: Look::Classic,
             direct_commit: false,
             hovered: None,
             selection: None,
@@ -1013,6 +1041,12 @@ impl Skin {
             sprites: vec![],
             layer_a: None,
             layer_b: None,
+        }
+    }
+    pub fn set_look(&mut self, look: Look) {
+        if self.look != look {
+            self.look = look;
+            self.sprites.clear();
         }
     }
     /// React to what the user just did (no-op with animations off).
@@ -1099,7 +1133,7 @@ impl Skin {
         self.prefs.animations
             || self.hold_seconds().is_some()
             || self.mood == Mood::Thinking
-            || (self.prefs.mascot && warmup_pending())
+            || (self.prefs.mascot && self.look.state().load(Ordering::Acquire) == 1)
     }
     fn fade(&self) -> f32 {
         match self.hold_seconds() {
@@ -1200,7 +1234,12 @@ impl Skin {
         let sprite_w = p(if compact { SPRITE_W_COMPACT } else { SPRITE_W }).round();
         let top_space = if mascot {
             let room = if self.prefs.animations { HOP_ROOM } else { 0.0 };
-            (sprite_w * SPRITE_ASPECT * (1.0 - SPRITE_REST) + p(4.0 + room)).ceil()
+            let rest = if self.look.portrait() {
+                0.0
+            } else {
+                SPRITE_REST
+            };
+            (sprite_w * SPRITE_ASPECT * (1.0 - rest) + p(4.0 + room)).ceil()
         } else {
             p(6.0).ceil()
         };
@@ -1789,15 +1828,12 @@ impl Skin {
             return true;
         }
         // Never wait for an in-progress decoder on a TSF/UI thread.
-        let Some(original) = sprite_ready(mood) else {
+        let Some(original) = self.look.ready(mood) else {
             return false;
         };
         let height = (original.height() as f32 * width as f32 / original.width() as f32)
             .round()
             .max(1.0) as u32;
-        if self.sprites.len() >= 10 {
-            self.sprites.clear();
-        }
         self.sprites.push((
             mood,
             width,
@@ -1904,8 +1940,23 @@ impl Skin {
             }
         }
         if self.prefs.mascot {
-            let width = self.geom.sprite_w;
-            let frame_mood = if self.mood == Mood::Peek
+            // Keep both frames alive until the wave has been composited.
+            if self.sprites.len() >= 10 {
+                self.sprites.clear();
+            }
+            let width = if self.look == Look::Classic {
+                self.geom.sprite_w
+            } else {
+                // Square costume tiles include the headwear and hands.
+                (self.geom.sprite_w as f32 * SPRITE_ASPECT).round() as u32
+            };
+            let frame_mood = if self.look != Look::Classic
+                && self.mood == Mood::Peek
+                && self.prefs.animations
+                && self.motion.celebrating()
+            {
+                Mood::Heart
+            } else if self.mood == Mood::Peek
                 && self.prefs.animations
                 && (((elapsed % 4.2) > 3.80 && (elapsed % 4.2) < 3.94) || self.motion.wincing())
             {
@@ -1914,7 +1965,8 @@ impl Skin {
                 self.mood
             };
             let has_frame = self.scaled_sprite(frame_mood, width);
-            let has_wave = self.mood == Mood::Success
+            let has_wave = self.look == Look::Classic
+                && self.mood == Mood::Success
                 && self.prefs.animations
                 && self.scaled_sprite(Mood::SuccessWave, width);
             if has_frame {
@@ -1934,8 +1986,12 @@ impl Skin {
                 let left = (card_right - image.width() as f32 - p(10.0)).round();
                 let rest = card_top + image.height() as f32 * SPRITE_REST;
                 // Never above the window: her head would be cut off.
-                let bottom = (rest + bob - p(self.motion.lift()))
-                    .max(image.height() as f32 * self.motion.squash());
+                let bottom = if self.look.portrait() {
+                    card_top
+                } else {
+                    (rest + bob - p(self.motion.lift()))
+                        .max(image.height() as f32 * self.motion.squash())
+                };
                 let wave = has_wave.then(|| {
                     &self
                         .sprites
@@ -2147,6 +2203,42 @@ mod tests {
     use super::*;
     /// Monospace stand-in so geometry is testable without a font.
     struct Mono;
+    #[test]
+    fn costumes_have_nine_distinct_frames_and_switch_without_stale_pixels() {
+        let mut strip = preview_skin("candidate", 1.0);
+        strip.prefs.animations = false;
+        let mut previous = Vec::new();
+        for (look, key, _) in LOOKS.into_iter().skip(1) {
+            assert!(look.load_sheet(), "{key}");
+            let mut seen = std::collections::HashSet::new();
+            for mood in [
+                Mood::Peek,
+                Mood::Blink,
+                Mood::Thinking,
+                Mood::Success,
+                Mood::Heart,
+                Mood::Nap,
+                Mood::Intro,
+                Mood::Action,
+                Mood::Finale,
+            ] {
+                let tile = look.ready(mood).unwrap();
+                assert_eq!(tile.dimensions(), (240, 240));
+                assert!(tile.pixels().any(|p| p[3] == 0), "{key} {mood:?}");
+                // Downsampling translucent inks may leave no exact 255s.
+                let solid = tile.pixels().filter(|p| p[3] >= 240).count();
+                assert!(solid > tile.as_raw().len() / 16, "{key} {mood:?} ({solid})");
+                assert!(seen.insert(tile.as_raw()), "{key} {mood:?}");
+            }
+            strip.set_look(look);
+            assert!(strip.sprites.is_empty());
+            strip.layout(&mut Mono, 1920);
+            let pixels = strip.paint(&mut Mono).pixels;
+            assert!(!strip.sprites.is_empty());
+            assert!(pixels != previous, "{key}");
+            previous = pixels;
+        }
+    }
     impl TextRaster for Mono {
         fn measure(&mut self, value: &str, px: i32, _bold: bool) -> i32 {
             value

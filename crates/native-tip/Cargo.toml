@@ -1,4 +1,5 @@
 [package]
+build = "../pack-looks.rs"
 name = "clay-tip"
 version = "0.1.0"
 edition = "2021"
@@ -6,6 +7,9 @@ edition = "2021"
 [lib]
 name = "clay_tip"
 crate-type = ["cdylib"]
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dependencies]
 windows-core = "0.61"
