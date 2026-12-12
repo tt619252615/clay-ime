@@ -11,6 +11,22 @@
 > [!NOTE]
 > 0.3.3 仍处于开发测试阶段。在 Windows 11 x64 的 ChatGPT 桌面端，已验证中文上屏和 Ctrl+Enter 草稿译英上屏。此次实测使用了适配本机 Ollama 端口的翻译程序。详见[测试记录](docs/TESTING.md)和[已知问题](docs/KNOWN-ISSUES.md)。
 
+## 看看陶陶
+
+<p align="center">
+  <img src="assets/previews/looks-chibi.gif" alt="六位手绘 Q 版女生同时表演招牌动作，随后回应摸头">
+</p>
+
+<p align="center">
+  <img src="assets/previews/looks-reactions.gif" alt="六位女生落地、害羞和开心的小表情">
+</p>
+
+<p align="center">
+  <img src="assets/previews/paper-ink-actions.gif" alt="素纸与墨夜主题下，原版陶陶挥手、比心、跳跃和吹泡泡">
+</p>
+
+动图由桌面陶陶的绘制代码导出，只展示外观和动作，不代表真实应用里的输入已验证。更多形象见[二次元女生](assets/previews/looks-portraits.gif)、[六套换装](assets/previews/looks-wardrobe.gif)和[星燃、澜汐与小棉芯](assets/previews/looks-show.gif)。
+
 ## 功能
 
 - **真正的系统输入法**：注册为 Windows 输入服务，在原应用里出拼音候选，不另开面板；不替换微软拼音，不改默认输入法。
