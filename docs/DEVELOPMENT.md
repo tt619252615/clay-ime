@@ -41,7 +41,7 @@ cd <your-checkout>\clay-ime
 
 安装涉及当前用户COM、需要管理员许可的TSF系统注册、当前用户启用列表；不替换微软拼音、不修改默认输入法。UAC必须由用户手动确认，不自动提权。新版先预部署并启动统一词库服务，避免首次在目标应用里编译词库。
 
-升级仅切换本项目HKCU DLL指针，备份在 `outputs/install-backups`；使用 `scripts\upgrade.ps1 -Rollback <该备份绝对路径>` 回滚。已加载的旧DLL不会瞬时升级，必须退出对应应用再打开，保留旧目录。旧版C ABI仍占用词库、旧host有活动session或服务路径不匹配时明确停止操作，不能删除LOCK文件、禁用学习或强杀其它应用来冒充成功。
+升级只用于没用过热更新的机器；用过热更新的机器不要运行 `scripts\upgrade.ps1`，见下面“热更新”一节。升级仅切换本项目HKCU DLL指针，备份在 `outputs/install-backups`；使用 `scripts\upgrade.ps1 -Rollback <该备份绝对路径>` 回滚。已加载的旧DLL不会瞬时升级，必须退出对应应用再打开，保留旧目录。旧版C ABI仍占用词库、旧host有活动session或服务路径不匹配时明确停止操作，不能删除LOCK文件、禁用学习或强杀其它应用来冒充成功。
 
 卸载后如仍有活动session，需先关闭相关应用，再运行匹配包的 `clay-rime-control.exe --shutdown <host.exe绝对路径>`；不要把注册移除等同于全部运行进程已退出。
 
@@ -62,7 +62,7 @@ cd <your-checkout>\clay-ime
 - 新 DLL 加载失败时，应用继续用当前版本，不会失去输入法。
 - 旧 DLL 不会从应用里卸载（DLL 正在用时卸载不安全），每次更新每个应用多占几 MB，应用退出后释放。
 - 以管理员身份运行的应用不读当前用户的热更新指针，始终使用加载器所在包里的版本。
-- 拼音服务（rime-host）协议或词库变了时不能热更新，仍按下面的兼容升级或完整升级流程。
+- 拼音服务（rime-host）协议或词库变了时不能热更新。没用过热更新的机器关闭应用后用 `scripts\upgrade.ps1`；用过热更新的机器目前没有升级方式：不要运行 `scripts\upgrade.ps1`（它在拒绝前会停掉拼音服务并重新部署词库），`scripts\switch-compatible-tip.ps1` 也会拒绝。
 - 桌面陶陶（`clay-mascot.exe`）同时换成新版本，位置和收起状态保留。
 
 ## 复用现有拼音服务的免注销升级
@@ -74,7 +74,7 @@ cd <your-checkout>\clay-ime
 .\scripts\switch-compatible-tip.ps1 -ExpectedOldVersion 0.2.4 -NewVersion 0.2.6
 ```
 
-这次从 PR 提交 `3db7db7` 构建；客户端的 broker 协议与 0.2.2 兼容，词库清单一致。安装前通过该版本客户端在独立会话查询了拼音候选，未提交文字。兼容包锁定具体 sibling 包并校验其清单，保留路径、SID 和协议校验，切换时不停止已运行的共享 broker。必须保留共享 broker 版本目录；此做法不适用于不兼容的协议或词库升级。一般安装/升级脚本会拒绝兼容包，避免误换共享 broker。
+这次从 PR 提交 `3db7db7` 构建；客户端的 broker 协议与 0.2.2 兼容，词库清单一致。安装前通过该版本客户端在独立会话查询了拼音候选，未提交文字。兼容包锁定具体 sibling 包并校验其清单，保留路径、SID 和协议校验，切换时不停止已运行的共享 broker。必须保留共享 broker 版本目录；此做法不适用于不兼容的协议或词库升级。一般安装/升级脚本会拒绝兼容包，避免误换共享 broker。用过热更新的机器目前没有升级方式：不要运行 `scripts\upgrade.ps1`（它在拒绝前会停掉拼音服务并重新部署词库），`scripts\switch-compatible-tip.ps1` 也会拒绝。
 
 新启动的应用进程加载新 TIP；已经驻留旧 DLL 的应用不会自动热替换，需要完整退出后重开该应用，但无需注销 Windows。不重新打开的 0.2.2 应用仍与原服务匹配；依赖其他路径的旧版本（如 0.2.4）不因本步骤变得兼容。
 
