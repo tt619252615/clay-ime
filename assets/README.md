@@ -24,6 +24,21 @@
 
 ## 资产
 
+### 素纸与墨夜预览
+
+在 Windows 仓库根目录运行以下命令。示例直接调用候选条和桌面陶陶的绘制代码，使用示例文字，不注册输入法，也不会更改桌面设置。
+
+```powershell
+cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- assets/previews/paper-ink.png
+cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- assets/previews/paper-ink-actions.gif
+```
+
+![素纸与墨夜的候选条和桌面陶陶](previews/paper-ink.png)
+
+![左侧依次展示挥手、比心、跳跃，右侧展示吹泡泡与落地](previews/paper-ink-actions.gif)
+
+### 角色原图
+
 `taotao-peek-v1.png`、`taotao-blink-v1.png`、`taotao-thinking-v1.png`、`taotao-success-v1.png`、`taotao-success-wave-v1.png`。
 
 已读文件验证前两张为 RGBA 1536×1024，透明角像素alpha=0。其它帧会在构建/renderer加载测试中检查。动态图效果不应仅凭这些静态素材宣称通过。

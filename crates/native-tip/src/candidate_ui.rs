@@ -6,6 +6,8 @@
 mod gdi;
 #[path = "skin.rs"]
 mod skin;
+#[path = "theme.rs"]
+mod theme;
 use crate::mascot_protocol::{self as protocol, Activity, Nudge, Report};
 use gdi::{dib, Gdi};
 use skin::{Hit, Mood, Preferences, Reaction, Skin};
@@ -70,30 +72,6 @@ pub fn settings() -> Option<&'static serde_json::Value> {
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         })
         .as_ref()
-}
-/// `"theme": "light" | "dark" | "auto"` (default: follow Windows app mode).
-fn dark_theme() -> bool {
-    match settings().and_then(|s| s["theme"].as_str()) {
-        Some("light") => false,
-        Some("dark") => true,
-        _ => unsafe {
-            use windows_sys::Win32::System::Registry::*;
-            let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-            let name = wide("AppsUseLightTheme");
-            let mut value: u32 = 1;
-            let mut size = std::mem::size_of::<u32>() as u32;
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                &mut value as *mut u32 as *mut _,
-                &mut size,
-            ) == 0
-                && value == 0
-        },
-    }
 }
 fn preferences() -> Preferences {
     static PREFS: OnceLock<Preferences> = OnceLock::new();
@@ -396,7 +374,7 @@ impl CandidateUi {
             .is_none_or(|at| at.elapsed().as_secs() >= 2)
         {
             self.content.theme_checked = Some(Instant::now());
-            self.content.skin.dark = dark_theme();
+            self.content.skin.theme = theme::current();
         }
         unsafe {
             if self.hwnd.is_null() {
