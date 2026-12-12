@@ -13,11 +13,19 @@
 //! main.rs owns the window. Pixels are premultiplied BGRA.
 use super::protocol::{Activity, Nudge};
 use super::skin::{
-    sprite_ready, wave_mix, Canvas, InputMode, Mood, Motion, Palette, Reaction, TextRaster,
-    CHIP_PX, DARK, HINT_PX, LIGHT,
+    wave_mix, Canvas, InputMode, Look, Mood, Motion, Palette, Reaction, TextRaster, Theme, CHIP_PX,
+    HINT_PX,
 };
 use image::{imageops::FilterType, RgbaImage};
 use std::time::{Duration, Instant};
+#[path = "gestures.rs"]
+pub(crate) mod gestures;
+use gestures::Gesture;
+#[path = "props.rs"]
+mod props;
+#[path = "routine.rs"]
+mod routine;
+use routine::routine;
 
 // Geometry in DIPs (scaled by monitor DPI).
 const MARGIN: f32 = 8.0; // transparent space for the soft shadow
@@ -42,7 +50,6 @@ const NAP_AFTER: f32 = 150.0;
 /// Quiet time before her first idle action, after typing, and between two.
 const FIRST_ANTIC: u64 = 15;
 const AFTER_INPUT: u64 = 20;
-const ANTIC_PAUSE: (u64, u64) = (14, 30);
 /// Keys typed with no pause longer than this count as one typing session.
 const SESSION_GAP: f32 = 3.0;
 /// After a session this long (keys), she stretches once typing stops.
@@ -59,20 +66,38 @@ pub enum Antic {
     Look,
     Think,
     Hum,
+    Heart,
+    Bubbles,
+    Dance,
+    Read,
+    Stars,
+    Nuzzle,
+    Gesture(Gesture),
+    Story,
+    Intro,
+    Action,
+    Finale,
+    Land,
     Stretch,
     Nap,
 }
 impl Antic {
-    const AWAKE: [Antic; 7] = [
+    const AWAKE: [Antic; 12] = [
         Antic::Wave,
         Antic::Hop,
         Antic::Sway,
         Antic::Look,
         Antic::Think,
         Antic::Hum,
+        Antic::Bubbles,
         Antic::Stretch,
+        Antic::Heart,
+        Antic::Dance,
+        Antic::Read,
+        Antic::Stars,
     ];
-    fn seconds(self) -> f32 {
+    const COSTUME: [Antic; 4] = [Antic::Story, Antic::Intro, Antic::Action, Antic::Finale];
+    fn seconds(self, look: Look) -> f32 {
         match self {
             Antic::Wave => 1.6,
             Antic::Hop => 0.9,
@@ -80,6 +105,16 @@ impl Antic {
             Antic::Look => 2.6,
             Antic::Think => 2.6,
             Antic::Hum => 3.4,
+            Antic::Heart => 1.5,
+            Antic::Bubbles => 2.8,
+            Antic::Dance => 3.2,
+            Antic::Read => 4.0,
+            Antic::Stars => 2.6,
+            Antic::Nuzzle => 1.4,
+            Antic::Story => routine(look).cuts[2],
+            Antic::Intro | Antic::Action | Antic::Finale => 2.5,
+            Antic::Land => 1.2,
+            Antic::Gesture(g) => g.seconds(look),
             Antic::Stretch => 1.4,
             Antic::Nap => 45.0,
         }
@@ -110,7 +145,11 @@ pub enum PetHit {
 
 pub struct Pet {
     pub scale: f32,
-    pub dark: bool,
+    pub theme: Theme,
+    look: Look,
+    idle_bag: Vec<Antic>,
+    hover_since: Option<Instant>,
+    hover_step: usize,
     pub animations: bool,
     /// Chinese or English badge.
     pub mode: InputMode,
@@ -126,13 +165,19 @@ pub struct Pet {
     session: u32,
     /// Patted this many times in a row, and when last.
     pats: (u32, Instant),
-    /// She waved because she was patted: the plate says hi.
-    greeted: bool,
+    /// A short reply to a pat, distinct from a spontaneous idle action.
+    reply: Option<&'static str>,
     antic: Option<(Antic, Instant)>,
     next_antic: Instant,
     last_antic: Option<Antic>,
     rng: u64,
-    sprites: Vec<(Mood, u32, RgbaImage)>,
+    sprites: Vec<(Pose, u32, RgbaImage)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pose {
+    Base(Mood),
+    Extra(Gesture),
 }
 
 impl Pet {
@@ -140,7 +185,11 @@ impl Pet {
         let now = Instant::now();
         Self {
             scale: 1.0,
-            dark: false,
+            theme: Theme::Light,
+            look: Look::Classic,
+            idle_bag: Vec::new(),
+            hover_since: None,
+            hover_step: 0,
             animations,
             mode: InputMode::Chinese,
             collapsed: false,
@@ -151,7 +200,7 @@ impl Pet {
             motion: Motion::default(),
             session: 0,
             pats: (0, now),
-            greeted: false,
+            reply: None,
             antic: None,
             next_antic: now + Duration::from_secs(FIRST_ANTIC),
             last_antic: None,
@@ -160,11 +209,7 @@ impl Pet {
         }
     }
     fn palette(&self) -> &'static Palette {
-        if self.dark {
-            &DARK
-        } else {
-            &LIGHT
-        }
+        self.theme.palette()
     }
     fn p(&self, value: f32) -> f32 {
         value * self.scale
@@ -178,6 +223,64 @@ impl Pet {
     }
 
     // ------------------------------------------------------------ state
+    pub fn look(&self) -> Look {
+        self.look
+    }
+    pub fn set_look(&mut self, look: Look) {
+        if self.look != look {
+            self.look = look;
+            self.sprites.clear();
+            self.idle_bag.clear();
+            self.hover_step = 0;
+            self.last_antic = None;
+            self.touch();
+        }
+    }
+    pub fn tricks(&self) -> Vec<(Antic, &'static str)> {
+        let mut actions = vec![
+            (Antic::Wave, "挥挥手"),
+            (Antic::Heart, "比心"),
+            (Antic::Bubbles, "吹泡泡"),
+            (Antic::Hum, "哼首歌"),
+            (Antic::Hop, "蹦一蹦"),
+            (Antic::Dance, "跳一支舞"),
+            (Antic::Stars, "追流星"),
+            (Antic::Read, "看会儿书"),
+            (Antic::Stretch, "伸懒腰"),
+            (Antic::Nap, "打个盹"),
+            (Antic::Story, routine(self.look).title),
+        ];
+        actions.extend(
+            Gesture::ALL
+                .map(Antic::Gesture)
+                .into_iter()
+                .zip(gestures::labels(self.look)),
+        );
+        let labels = match self.look {
+            Look::Classic => return actions,
+            Look::Cat => ["捂眼睛", "亮爪爪", "抱小猫"],
+            Look::Star => ["望远镜寻星", "挥魔杖", "捧星星"],
+            Look::Peach => ["掩扇偷看", "品茶", "吹笛子"],
+            Look::Dj => ["戴耳机听歌", "拿麦开唱", "双手比耶"],
+            Look::Cake => ["搅拌奶油", "端出小蛋糕", "偷吃一口"],
+            Look::Panda => ["躲在竹叶后", "举起小熊猫", "抱熊猫入睡"],
+            Look::Gpt => ["画机器人", "放飞纸飞机", "抱机器人"],
+            Look::Mint => ["画机器人", "展示小助手", "贴贴机器人"],
+            Look::Minto => ["玩拼图", "举起小机器人", "贴贴机器人"],
+            Look::Grok | Look::Nova => ["挥发车旗", "发射火箭", "捧起星球"],
+            Look::Gemini | Look::Lyra => ["看水晶球", "召唤双星", "抱星星玩偶"],
+            Look::DeepSeek => ["听贝壳", "吹海洋泡泡", "抱小蓝鲸"],
+            Look::Tide => ["听海螺", "吹海洋泡泡", "抱小蓝鲸"],
+            Look::Qwen | Look::Kite => ["折彩纸", "放飞纸鹤", "指尖停蝶"],
+            Look::Claude | Look::Maple => ["画速写", "展示向日葵", "喝热可可"],
+        };
+        actions.extend(
+            [Antic::Intro, Antic::Action, Antic::Finale]
+                .into_iter()
+                .zip(labels),
+        );
+        actions
+    }
     pub fn set_mode(&mut self, english: bool) {
         let mode = if english {
             InputMode::English
@@ -196,6 +299,8 @@ impl Pet {
             self.since = Instant::now();
             if activity != Activity::Idle {
                 self.antic = None;
+                self.reply = None;
+                self.pats.0 = 0;
             }
         }
     }
@@ -208,9 +313,11 @@ impl Pet {
     /// from a nap).
     fn touch(&mut self) {
         let now = Instant::now();
+        self.hover_since = None;
         self.poked = now;
         self.antic = None;
-        self.greeted = false;
+        self.reply = None;
+        self.pats.0 = 0;
         self.next_antic = now + Duration::from_secs(AFTER_INPUT);
     }
     /// The input method reports what the user just did.
@@ -230,8 +337,41 @@ impl Pet {
         }
         self.react(reaction);
     }
-    /// Patted: wave back; three quick pats make her hop for joy.
+    pub fn set_animations(&mut self, enabled: bool) {
+        self.animations = enabled;
+        if !enabled {
+            self.touch();
+            self.motion = Motion::default();
+        }
+    }
+
+    pub fn set_collapsed(&mut self, collapsed: bool) {
+        self.collapsed = collapsed;
+        self.touch();
+    }
+
+    pub fn can_play(&self) -> bool {
+        self.animations
+            && !self.collapsed
+            && matches!(self.activity(), Activity::Idle | Activity::Typing)
+    }
+
+    /// Desk interactions never replace a translation, result or error.
+    pub fn play(&mut self, antic: Antic) {
+        if self.can_play() {
+            self.touch();
+            if antic == Antic::Story {
+                self.reply = Some(routine(self.look).title);
+            }
+            self.antic = Some((antic, Instant::now()));
+        }
+    }
+
+    /// Keep the first three pats. A fourth unlocks her personal cheer.
     pub fn greet(&mut self) {
+        if !self.can_play() {
+            return;
+        }
         let now = Instant::now();
         let (count, last) = self.pats;
         let count = if last.elapsed().as_secs_f32() < PAT_GAP {
@@ -239,14 +379,19 @@ impl Pet {
         } else {
             1
         };
-        self.pats = (count, now);
-        if count >= 3 {
-            self.pats = (0, now);
+        let script = routine(self.look);
+        let (antic, line) = match count {
+            1 | 2 => script.pats[count as usize - 1],
+            4 => (Antic::Gesture(Gesture::Cheer), "好开心"),
+            _ if self.look == Look::Classic => (Antic::Wave, "好耶！"),
+            _ => (Antic::Story, script.title),
+        };
+        self.play(antic);
+        self.pats = (count % 4, now);
+        self.reply = Some(line);
+        if count == 3 && self.look == Look::Classic {
             self.react(Reaction::Commit);
         }
-        self.antic = Some((Antic::Wave, now));
-        self.greeted = true;
-        self.next_antic = now + Duration::from_secs(10);
     }
     /// Done/Failed are shown briefly, then she is idle again.
     pub fn activity(&self) -> Activity {
@@ -261,8 +406,17 @@ impl Pet {
     fn antic(&self) -> Option<(Antic, f32)> {
         self.antic.and_then(|(antic, at)| {
             let t = at.elapsed().as_secs_f32();
-            (t < antic.seconds()).then_some((antic, t))
+            (t < antic.seconds(self.look)).then_some((antic, t))
         })
+    }
+    fn gesture(&self) -> Option<(Gesture, f32)> {
+        let (action, t) = self.antic()?;
+        let g = match action {
+            Antic::Land => Gesture::Surprise,
+            Antic::Gesture(g) => g,
+            _ => return None,
+        };
+        Some((g, t / action.seconds(self.look)))
     }
     fn dozing(&self) -> bool {
         matches!(self.antic(), Some((Antic::Nap, _)))
@@ -270,12 +424,30 @@ impl Pet {
     /// Advance her idle life; call before painting.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if self
+            .hover_since
+            .is_some_and(|at| at.elapsed().as_millis() >= 750)
+        {
+            self.hover_since = None;
+            if self.hovered == Some(PetHit::Sprite)
+                && self.activity() == Activity::Idle
+                && (self.antic.is_none() || self.dozing())
+            {
+                let replies = [
+                    Antic::Nuzzle,
+                    Antic::Gesture(Gesture::Bashful),
+                    Antic::Gesture(Gesture::Cheer),
+                ];
+                self.play(replies[self.hover_step]);
+                self.hover_step = (self.hover_step + 1) % replies.len();
+            }
+        }
         if let Some((antic, at)) = self.antic {
-            if at.elapsed().as_secs_f32() >= antic.seconds() {
+            if at.elapsed().as_secs_f32() >= antic.seconds(self.look) {
                 self.antic = None;
-                self.greeted = false;
+                self.reply = None;
                 self.last_antic = Some(antic);
-                let (low, high) = ANTIC_PAUSE;
+                let (low, high) = routine(self.look).pause;
                 let pause = low + self.random() % (high - low + 1);
                 self.next_antic = now + Duration::from_secs(pause);
                 if antic == Antic::Nap {
@@ -286,6 +458,7 @@ impl Pet {
         }
         // A long typing session just ended: a good stretch.
         let calm = self.animations
+            && !self.collapsed
             && self.antic.is_none()
             && self.hovered.is_none()
             && !self.motion.moving()
@@ -301,16 +474,45 @@ impl Pet {
             return;
         }
         let idle = self.poked.elapsed().as_secs_f32();
-        let antic = if idle > NAP_AFTER && self.random() % 3 == 0 {
-            Antic::Nap
-        } else {
-            loop {
-                let pick = Antic::AWAKE[(self.random() % Antic::AWAKE.len() as u64) as usize];
-                if Some(pick) != self.last_antic {
-                    break pick;
+        let antic =
+            if idle > NAP_AFTER && self.last_antic != Some(Antic::Nap) && self.random() % 3 == 0 {
+                Antic::Nap
+            } else {
+                // Draw without replacement. Give each trick one turn before
+                // starting the next round, including the look-specific poses.
+                if self.idle_bag.is_empty() {
+                    self.idle_bag.extend(Antic::AWAKE);
+                    for i in (1..self.idle_bag.len()).rev() {
+                        let j = self.random() as usize % (i + 1);
+                        self.idle_bag.swap(i, j);
+                    }
+                    // Start with her story and space the individual poses
+                    // three ordinary actions apart. Pop from the back.
+                    if self.look != Look::Classic {
+                        let mut beats = [Antic::Intro, Antic::Action, Antic::Finale];
+                        for i in (1..beats.len()).rev() {
+                            beats.swap(i, self.random() as usize % (i + 1));
+                        }
+                        for (i, beat) in beats.into_iter().enumerate() {
+                            self.idle_bag.insert(3 + 4 * i, beat);
+                        }
+                    }
+                    // Slip one new reaction into each third of the round.
+                    let mut reactions = Gesture::ALL;
+                    let stride = self.idle_bag.len() / reactions.len();
+                    for i in (0..reactions.len()).rev() {
+                        reactions.swap(i, self.random() as usize % (i + 1));
+                        self.idle_bag
+                            .insert(i * stride + 1, Antic::Gesture(reactions[i]));
+                    }
+                    self.idle_bag.push(Antic::Story);
+                    if self.last_antic == Some(Antic::Story) {
+                        let last = self.idle_bag.len() - 1;
+                        self.idle_bag.swap(last, last - 1);
+                    }
                 }
-            }
-        };
+                self.idle_bag.pop().unwrap()
+            };
         self.antic = Some((antic, now));
     }
 
@@ -321,7 +523,13 @@ impl Pet {
             return 0.0;
         }
         let antic = match self.antic() {
+            Some((Antic::Dance, t)) => (t * std::f32::consts::PI / 0.4).sin().abs() * 4.5,
+            Some((Antic::Read, t)) => -1.5 * (t * 3.1).sin().abs(),
             Some((Antic::Hop, t)) => (t / 0.45 * std::f32::consts::PI).sin().abs() * 5.2,
+            Some((Antic::Land, t)) => {
+                // A soft landing followed by a smaller rebound.
+                -3.4 * (t * 22.0).sin() * (-6.0 * t).exp()
+            }
             _ => 0.0,
         };
         antic + self.motion.lift()
@@ -329,11 +537,14 @@ impl Pet {
     /// Lean (shear, see Canvas::figure): she rocks from where she sits.
     fn lean(&self) -> f32 {
         let antic = match self.antic() {
+            Some((Antic::Dance, t)) => 0.075 * (t * std::f32::consts::TAU / 0.8).sin(),
+            Some((Antic::Stars, t)) => -0.08 * (t * std::f32::consts::PI / 2.6).sin(),
             Some((Antic::Sway, t)) => {
-                let envelope = (t / Antic::Sway.seconds() * std::f32::consts::PI).sin();
+                let envelope = (t / Antic::Sway.seconds(self.look) * std::f32::consts::PI).sin();
                 (t * std::f32::consts::TAU / 1.2).sin() * 0.06 * envelope
             }
             Some((Antic::Hum, t)) => (t * std::f32::consts::TAU / 1.7).sin() * 0.03,
+            Some((Antic::Heart | Antic::Bubbles, t)) => -0.07 * (t * 3.0).sin().max(0.0),
             _ => 0.0,
         };
         antic + self.motion.lean()
@@ -344,6 +555,7 @@ impl Pet {
     }
     fn antic_stretch(&self) -> f32 {
         match self.antic() {
+            Some((Antic::Land, t)) => 1.0 - 0.08 * (t * 22.0).sin() * (-6.0 * t).exp(),
             Some((Antic::Stretch, t)) if t < 0.7 => {
                 1.0 + 0.07 * (t / 0.7 * std::f32::consts::PI).sin()
             }
@@ -390,10 +602,12 @@ impl Pet {
             } else {
                 BLINK_PERIOD - phase
             };
+            // An overdue idle action may be blocked by hover or collapse.
+            // Don't spin a 16 ms timer waiting for it to become eligible.
             let until_antic = self
                 .next_antic
-                .saturating_duration_since(Instant::now())
-                .as_secs_f32();
+                .checked_duration_since(Instant::now())
+                .map_or(0.4, |d| d.as_secs_f32());
             ((wait.min(until_antic) * 1000.0).ceil() as u32 + 5).clamp(16, 400)
         } else {
             400
@@ -412,7 +626,8 @@ impl Pet {
             self.hovered,
             self.mode == InputMode::English,
             self.collapsed,
-            self.dark,
+            self.theme,
+            self.look,
             self.scale.to_bits(),
             self.sprites_ready(),
             self.antic().map(|(antic, _)| antic),
@@ -432,7 +647,7 @@ impl Pet {
         h.finish()
     }
     fn sprites_ready(&self) -> bool {
-        sprite_ready(Mood::Peek).is_some()
+        self.look.ready(Mood::Peek).is_some()
     }
     fn frame_mood(&self) -> Mood {
         match self.activity() {
@@ -441,10 +656,36 @@ impl Pet {
             _ => (),
         }
         match self.antic() {
+            Some((Antic::Story, t)) => routine(self.look).pose(self.look, t),
+            Some((Antic::Intro, _)) => Mood::Intro,
+            Some((Antic::Action, _)) => Mood::Action,
+            Some((Antic::Finale, _)) => Mood::Finale,
+            Some((Antic::Read, _)) => Mood::Thinking,
+            Some((Antic::Dance, t)) => match (t / 0.4) as u32 % 4 {
+                0 | 2 => Mood::Success,
+                1 => Mood::Blink,
+                _ => Mood::Heart,
+            },
+            Some((Antic::Nuzzle, t)) => routine(self.look).on_touch(t),
+            Some((Antic::Nap, _)) if self.look != Look::Classic => Mood::Nap,
+            Some((Antic::Heart, _)) if self.look != Look::Classic => Mood::Heart,
+            Some((Antic::Bubbles, _)) if matches!(self.look, Look::DeepSeek | Look::Tide) => {
+                Mood::Action
+            }
+            Some((Antic::Hum, _)) if self.look == Look::Dj => Mood::Action,
+            Some((Antic::Hum, _)) if self.look == Look::Peach => Mood::Finale,
             Some((Antic::Wave, _)) => Mood::Success,
             Some((Antic::Think, _)) => Mood::Thinking,
+            Some((Antic::Heart, t)) if t < 0.75 => Mood::Blink,
+            Some((Antic::Land, t))
+                if !Gesture::Surprise.visible(t / Antic::Land.seconds(self.look)) =>
+            {
+                Mood::Blink
+            }
+            Some((Antic::Gesture(g), t)) => g.bookend(t / g.seconds(self.look)),
             Some((Antic::Hum | Antic::Stretch | Antic::Nap, _)) => Mood::Blink,
             _ if self.motion.wincing() => Mood::Blink,
+            _ if self.look != Look::Classic && self.motion.celebrating() => Mood::Heart,
             _ if self.animations
                 && (self.poked.elapsed().as_secs_f32() % BLINK_PERIOD) > BLINK_PERIOD - 0.14 =>
             {
@@ -455,10 +696,23 @@ impl Pet {
     }
     /// One short line on the plate. Never contains typed text.
     pub fn status(&self) -> String {
+        if matches!(self.hovered, None | Some(PetHit::Sprite)) && self.activity() == Activity::Idle
+        {
+            if let (Some(reply), Some(_)) = (self.reply, self.antic()) {
+                return reply.into();
+            }
+        }
         match self.hovered {
             Some(PetHit::Badge) => return "切换中/英".into(),
             Some(PetHit::Collapse) => return "收起".into(),
-            Some(PetHit::Sprite) => return "拍拍陶陶".into(),
+            Some(PetHit::Sprite) if self.can_play() => {
+                return if self.look == Look::Classic {
+                    "拍拍陶陶"
+                } else {
+                    "长按互动"
+                }
+                .into();
+            }
             Some(PetHit::Plate) => return "拖动移动".into(),
             _ => (),
         }
@@ -475,7 +729,6 @@ impl Pet {
             Activity::Done => "已上屏".into(),
             Activity::Failed => "翻译失败".into(),
             Activity::Idle => match self.antic() {
-                Some((Antic::Wave, _)) if self.greeted => "嗨～".into(),
                 Some((antic, _)) if antic.line().is_some() => antic.line().unwrap_or("").into(),
                 _ if self.mode == InputMode::English => "英文输入".into(),
                 _ => "中文输入".into(),
@@ -497,8 +750,22 @@ impl Pet {
     fn sprite_w(&self) -> u32 {
         self.p(SPRITE_W).round().max(1.0) as u32
     }
+    fn aspect(&self) -> f32 {
+        if self.look == Look::Classic {
+            SPRITE_ASPECT
+        } else {
+            1.0
+        }
+    }
+    fn rest(&self) -> f32 {
+        if self.look.portrait() {
+            0.11
+        } else {
+            SPRITE_REST
+        }
+    }
     fn plate(&self) -> [f32; 4] {
-        let top = self.p(MARGIN + BUBBLE_H + SPRITE_W * SPRITE_ASPECT * (1.0 - SPRITE_REST));
+        let top = self.p(MARGIN + BUBBLE_H + SPRITE_W * self.aspect() * (1.0 - self.rest()));
         [
             self.p(MARGIN),
             top.round(),
@@ -522,9 +789,10 @@ impl Pet {
     fn sprite_box(&self) -> [f32; 4] {
         let [_, t, r, _] = self.plate();
         let width = self.sprite_w() as f32;
-        let height = width * SPRITE_ASPECT;
-        let left = (r - width - self.p(4.0)).round();
-        [left, t + height * SPRITE_REST - height, width, height]
+        let height = width * self.aspect();
+        let inset = if self.look.portrait() { 11.0 } else { 4.0 };
+        let left = (r - width - self.p(inset)).round();
+        [left, t + height * self.rest() - height, width, height]
     }
     /// Right end of the status text: just left of her hands.
     fn text_right(&self) -> f32 {
@@ -568,26 +836,32 @@ impl Pet {
     pub fn set_hover(&mut self, hit: PetHit) -> bool {
         let hovered = (hit != PetHit::Outside).then_some(hit);
         let changed = hovered != self.hovered;
+        if changed {
+            self.hover_since = (hit == PetHit::Sprite && self.can_play()).then(Instant::now);
+        }
         self.hovered = hovered;
         changed
     }
 
     // ------------------------------------------------------------ paint
-    fn scaled(&mut self, mood: Mood, width: u32) -> Option<usize> {
+    fn scaled(&mut self, pose: Pose, width: u32) -> Option<usize> {
         if let Some(index) = self
             .sprites
             .iter()
-            .position(|(m, w, _)| *m == mood && *w == width)
+            .position(|(m, w, _)| *m == pose && *w == width)
         {
             return Some(index);
         }
         // Never wait for the background decoder on the UI thread.
-        let original = sprite_ready(mood)?;
+        let original = match pose {
+            Pose::Base(mood) => self.look.ready(mood)?,
+            Pose::Extra(g) => gestures::ready(self.look, g)?,
+        };
         let height = (original.height() as f32 * width as f32 / original.width() as f32)
             .round()
             .max(1.0) as u32;
         self.sprites.push((
-            mood,
+            pose,
             width,
             image::imageops::resize(original, width, height, FilterType::Lanczos3),
         ));
@@ -603,6 +877,11 @@ impl Pet {
         let mut canvas = Canvas::new(width, height);
         if self.collapsed {
             self.paint_avatar(raster, &mut canvas);
+        } else if self.look.portrait() {
+            // The straight cut at the shoulders belongs behind the plate.
+            self.paint_sprite(&mut canvas);
+            self.paint_plate(raster, &mut canvas);
+            self.paint_bubble(raster, &mut canvas);
         } else {
             self.paint_plate(raster, &mut canvas);
             self.paint_sprite(&mut canvas);
@@ -749,15 +1028,38 @@ impl Pet {
     fn paint_sprite(&mut self, canvas: &mut Canvas) {
         let mood = self.frame_mood();
         let width = self.sprite_w();
-        let wave = self.wave_amount().filter(|mix| *mix > 0.0);
-        let wave_index = wave.and_then(|_| self.scaled(Mood::SuccessWave, width));
-        let Some(index) = self.scaled(mood, width) else {
+        let wave = self
+            .wave_amount()
+            .filter(|mix| *mix > 0.0 && self.look == Look::Classic);
+        let wave_index = wave.and_then(|_| self.scaled(Pose::Base(Mood::SuccessWave), width));
+        let extra = self.gesture().and_then(|(g, u)| {
+            if !g.visible(u) {
+                return None;
+            }
+            // The original resting pose is wider than the square reactions.
+            // Match its visible head size, independent of the plate's inset.
+            let side = if self.look == Look::Classic {
+                (width as f32 * 0.84).round().max(1.) as u32
+            } else {
+                width
+            };
+            self.scaled(Pose::Extra(g), side)
+        });
+        let Some(index) = extra.or_else(|| self.scaled(Pose::Base(mood), width)) else {
             return;
         };
         let [left, _, _, _] = self.sprite_box();
         let [_, plate_top, _, _] = self.plate();
         let image = &self.sprites[index].2;
-        let bottom = plate_top + image.height() as f32 * SPRITE_REST - self.p(self.hop());
+        let (dx, dy, lean) = match self.antic() {
+            Some((a, t)) if Antic::COSTUME.contains(&a) || a == Antic::Nuzzle => {
+                routine::movement(self.look, t / a.seconds(self.look))
+            }
+            Some((Antic::Gesture(g), t)) => g.movement(self.look, t / g.seconds(self.look)),
+            _ => (0., 0., 0.),
+        };
+        let left = left + (width - image.width()) as f32 * 0.5 + self.p(dx);
+        let bottom = plate_top + image.height() as f32 * self.rest() - self.p(self.hop() + dy);
         let other = wave_index.map(|i| (&self.sprites[i].2, wave.unwrap_or(0.0)));
         canvas.figure(
             image,
@@ -765,7 +1067,7 @@ impl Pet {
             left,
             bottom,
             self.stretch(),
-            self.lean(),
+            self.lean() + lean,
             self.mirrored(),
             1.0,
         );
@@ -774,10 +1076,12 @@ impl Pet {
         let head_x = left + image.width() as f32 * 0.2;
         let head_y = bottom - image.height() as f32 * 0.8;
         for sparkle in self.motion.sparkles() {
+            // The highest star can reach the top edge on the third pat.
+            let radius = self.p(sparkle.radius);
             canvas.sparkle(
                 head_x + self.p(sparkle.dx),
-                head_y + self.p(sparkle.dy),
-                self.p(sparkle.radius),
+                (head_y + self.p(sparkle.dy)).max(radius + 2.0),
+                radius,
                 c.accent,
                 c.paper,
                 sparkle.alpha,
@@ -844,7 +1148,74 @@ impl Pet {
                     if lit { 1.0 } else { 0.35 },
                 );
             }
-        } else if let Some((Antic::Hum, t)) = antic {
+        } else if let Some((g, u)) = self.gesture() {
+            self.paint_gesture(canvas, sl, st, g, u);
+        } else if let Some((action @ (Antic::Story | Antic::Nuzzle), t)) = antic {
+            self.paint_story(
+                canvas,
+                sl,
+                st,
+                t / action.seconds(self.look),
+                action == Antic::Nuzzle,
+            );
+        } else if let Some((Antic::Stars, t)) = antic {
+            // A point of light arcs over her head with a fading trail.
+            for i in (0..5).rev() {
+                let u = (t - i as f32 * 0.075) / 2.3;
+                if !(0.0..1.0).contains(&u) {
+                    continue;
+                }
+                let intensity = 1.0 - i as f32 * 0.18;
+                let x = anchor_x - self.p(78.0 - u * 69.0);
+                let y = anchor_y + self.p(12.0 - (u * std::f32::consts::PI).sin() * 30.0);
+                canvas.sparkle(
+                    x,
+                    y,
+                    self.p(7.5 * intensity),
+                    c.accent,
+                    c.paper,
+                    intensity * (u * 8.0).min(1.0) * ((1.0 - u) * 8.0).min(1.0),
+                );
+            }
+        } else if let Some((action @ Antic::Heart, t)) = antic {
+            // The heart floats up and left, clear of the collapse control.
+            let u = t / action.seconds(self.look);
+            let alpha = (u * 7.0).min(1.0) * ((1.0 - u) * 5.0).min(1.0);
+            let x = anchor_x - self.p(18.0 + 11.0 * u);
+            let y = anchor_y + self.p(10.0 - 25.0 * u);
+            let r = self.p(9.0 + 1.4 * (u * 4.0 * std::f32::consts::PI).sin());
+            self.heart(canvas, x, y, r, alpha);
+            canvas.sparkle(
+                x - self.p(14.0),
+                y + self.p(5.0),
+                self.p(4.5),
+                c.accent,
+                c.paper,
+                alpha,
+            );
+        } else if let Some((Antic::Bubbles, t)) = antic {
+            // Three staggered arcs. Draw the glint and rim independently
+            // so the transparent centres still read over a dark desktop.
+            for (i, size) in [7.5, 4.5, 6.0].into_iter().enumerate() {
+                let u = (t - i as f32 * 0.42) / 1.96;
+                if !(0.0..1.0).contains(&u) {
+                    continue;
+                }
+                let alpha = (u * 6.0).min(1.0) * ((1.0 - u) * 4.0).min(1.0);
+                let x = anchor_x - self.p(10.0 + (48.0 - 8.0 * i as f32) * u);
+                let y = anchor_y + self.p(18.0 - 39.0 * u + 3.0 * (7.0 * u + i as f32).sin());
+                let r = self.p(size * (0.55 + 0.45 * alpha));
+                canvas.round([x - r, y - r, x + r, y + r], r, c.pill, 0.45 * alpha);
+                canvas.ring(x, y, r, self.p(1.2), c.accent, alpha);
+                let h = r * 0.36;
+                canvas.round(
+                    [x - 1.5 * h, y - 1.6 * h, x - 0.3 * h, y - 0.4 * h],
+                    h * 0.6,
+                    [255; 3],
+                    alpha,
+                );
+            }
+        } else if let Some((Antic::Hum | Antic::Dance, t)) = antic {
             for i in 0..2 {
                 let phase = ((t * 0.6 + i as f32 * 0.5) % 1.0).abs();
                 let x = anchor_x - self.p(10.0 + 10.0 * i as f32) - self.p(4.0) * phase;
@@ -896,6 +1267,30 @@ impl Pet {
         }
     }
 
+    /// Two round lobes and a tapered base. Sample the edge at pixel scale
+    /// so the little heart stays smooth across desktop sizes and DPIs.
+    fn heart(&self, canvas: &mut Canvas, x: f32, y: f32, r: f32, alpha: f32) {
+        let c = self.palette();
+        for py in (y - r).floor() as i32..(y + r).ceil() as i32 {
+            for px in (x - r).floor() as i32..(x + r).ceil() as i32 {
+                let dx = (px as f32 + 0.5 - x).abs();
+                let dy = py as f32 + 0.5 - y;
+                let distance = if dy + 0.35 * r < dx - 0.45 * r {
+                    (dx - 0.45 * r).hypot(dy + 0.35 * r) - 0.55 * r
+                } else {
+                    (dx + dy - 0.1 * r) * std::f32::consts::FRAC_1_SQRT_2 - 0.55 * r
+                };
+                canvas.over(
+                    px,
+                    py,
+                    c.paper,
+                    alpha * (self.p(1.0) + 0.5 - distance).clamp(0.0, 1.0),
+                );
+                canvas.over(px, py, c.accent, alpha * (0.5 - distance).clamp(0.0, 1.0));
+            }
+        }
+    }
+
     /// An eighth note drawn with shapes (no font needed).
     fn note(&self, canvas: &mut Canvas, x: f32, y: f32, size: f32, color: [u8; 3], alpha: f32) {
         if alpha <= 0.0 {
@@ -937,12 +1332,17 @@ impl Pet {
             Mood::SuccessWave => Mood::Success,
             mood => mood,
         };
-        if let Some(index) = self.scaled(mood, width) {
+        if let Some(index) = self.scaled(Pose::Base(mood), width) {
             let lift = self.p(self.hop()) * 0.4;
             let image = &self.sprites[index].2;
             // Face centre of the frames, as a share of the frame size.
-            let left = cx - image.width() as f32 * 0.47;
-            let top = cy - image.height() as f32 * 0.44 - lift;
+            let (fx, fy) = if self.look == Look::Classic {
+                (0.47, 0.44)
+            } else {
+                (0.5, 0.55)
+            };
+            let left = cx - image.width() as f32 * fx;
+            let top = cy - image.height() as f32 * fy - lift;
             let inner = radius - self.p(1.5);
             for (x, y, p) in image.enumerate_pixels() {
                 if p[3] == 0 {
@@ -1007,9 +1407,11 @@ pub fn preview_pet(scenario: &str, scale: f32) -> Pet {
             pet.collapsed = true;
             pet.mode = InputMode::English;
         }
-        "dark" => pet.dark = true,
+        "paper" => pet.theme = Theme::Paper,
+        "ink" => pet.theme = Theme::Ink,
+        "dark" => pet.theme = Theme::Dark,
         "dark-en" => {
-            pet.dark = true;
+            pet.theme = Theme::Dark;
             pet.mode = InputMode::English;
             pet.hovered = Some(PetHit::Badge);
         }
@@ -1019,6 +1421,9 @@ pub fn preview_pet(scenario: &str, scale: f32) -> Pet {
         "look" => antic(&mut pet, Antic::Look, 1.0),
         "think" => antic(&mut pet, Antic::Think, 1.0),
         "hum" => antic(&mut pet, Antic::Hum, 0.9),
+        "heart" => antic(&mut pet, Antic::Heart, 0.65),
+        "bubbles" => antic(&mut pet, Antic::Bubbles, 1.6),
+        "land" => antic(&mut pet, Antic::Land, 0.07),
         "stretch" => antic(&mut pet, Antic::Stretch, 0.35),
         "nap" => antic(&mut pet, Antic::Nap, 1.2),
         _ => (),
@@ -1089,9 +1494,10 @@ mod tests {
             pet.last_antic = Some(antic);
             seen.push(antic);
         }
-        seen.sort_by_key(|a| *a as u8);
-        seen.dedup();
-        assert!(seen.len() >= 5, "{seen:?}");
+        assert!(
+            seen.iter().collect::<std::collections::HashSet<_>>().len() >= 5,
+            "{seen:?}"
+        );
         // Long idle: naps happen, and she wakes up with a stretch.
         pet.poked = Instant::now() - Duration::from_secs_f32(NAP_AFTER + 1.0);
         let napped = (0..60).any(|_| {
@@ -1147,6 +1553,261 @@ mod tests {
         assert_eq!(pet.status(), "英文输入");
     }
     #[test]
+    fn each_look_has_its_own_timeline_taps_and_touch_response() {
+        use std::collections::HashSet;
+        let mut titles = HashSet::new();
+        let mut taps = HashSet::new();
+        let mut responses = HashSet::new();
+        let mut timelines = HashSet::new();
+        for (look, key, _) in super::super::skin::LOOKS {
+            let r = routine(look);
+            let [a, b, end] = r.cuts;
+            assert!(0. < a && a < b && b < end && r.pause.0 <= r.pause.1);
+            assert!(
+                titles.insert(r.title) && r.title.chars().count() <= 4,
+                "{key}"
+            );
+            assert!(taps.insert(r.pats.map(|p| p.0)), "{key}");
+            assert!(responses.insert([r.on_touch(0.), r.on_touch(1.3)]), "{key}");
+            assert!(timelines.insert(r.cuts.map(f32::to_bits)), "{key}");
+            let mut pet = Pet::new(true, 3);
+            pet.set_look(look);
+            pet.next_antic = Instant::now();
+            pet.tick();
+            assert_eq!(pet.antic().unwrap().0, Antic::Story);
+            assert_eq!(pet.status(), "中文输入");
+            assert!(pet.tricks().contains(&(Antic::Story, r.title)));
+            for (action, line) in r.pats {
+                pet.greet();
+                assert_eq!(pet.antic().unwrap().0, action);
+                assert_eq!(pet.status(), line);
+            }
+            pet.greet();
+            if look != Look::Classic {
+                assert_eq!(pet.status(), r.title);
+                assert_eq!(pet.antic().unwrap().0, Antic::Story);
+            }
+            pet.antic = Some((
+                Antic::Story,
+                Instant::now() - Duration::from_secs_f32(end + 0.01),
+            ));
+            pet.tick();
+            assert!(pet.antic.is_none());
+            pet.play(Antic::Story);
+            pet.set_activity(Activity::Translating);
+            assert!(pet.antic().is_none());
+            pet.set_activity(Activity::Idle);
+            pet.play(Antic::Story);
+            pet.set_animations(false);
+            assert!(pet.antic().is_none());
+        }
+    }
+    #[test]
+    fn stories_animate_inside_the_window_above_the_plate() {
+        let mut pet = Pet::new(true, 1);
+        for (look, key, _) in super::super::skin::LOOKS {
+            pet.set_look(look);
+            let (w, h) = pet.size();
+            let [x, y, _, _] = pet.sprite_box();
+            let plate = pet.plate()[1] as usize;
+            let mut previous = vec![];
+            let mut changes = 0;
+            for frame in 1..10 {
+                let u = frame as f32 / 10.;
+                let (dx, dy, tilt) = routine::movement(look, u);
+                assert!(dx.abs() <= 10. && dy.abs() <= 8. && tilt.abs() <= 0.1);
+                let mut c = Canvas::new(w, h);
+                pet.paint_story(&mut c, x, y, u, false);
+                assert!(
+                    c.pixels[4 * w as usize * plate..].iter().all(|v| *v == 0),
+                    "{key} touched the plate"
+                );
+                if c.pixels != previous && c.pixels.iter().any(|v| *v != 0) {
+                    changes += 1;
+                }
+                previous = c.pixels;
+            }
+            assert!(changes >= 4, "{key} has too few distinct frames");
+            pet.play(Antic::Story);
+            pet.nudge(Nudge::Key);
+            assert!(pet.antic().is_none());
+        }
+    }
+    #[test]
+    fn custom_idle_round_visits_each_action_once_and_resets_on_change() {
+        let mut pet = Pet::new(true, 19);
+        pet.set_look(Look::Tide);
+        let mut expected = Antic::AWAKE.to_vec();
+        expected.extend(Antic::COSTUME);
+        expected.extend(Gesture::ALL.map(Antic::Gesture));
+        while !expected.is_empty() {
+            pet.next_antic = Instant::now();
+            pet.tick();
+            let action = pet.antic.take().unwrap().0;
+            let index = expected
+                .iter()
+                .position(|a| *a == action)
+                .expect("duplicate");
+            expected.swap_remove(index);
+            pet.last_antic = Some(action);
+        }
+        pet.next_antic = Instant::now();
+        pet.tick();
+        assert_ne!(pet.antic().unwrap().0, pet.last_antic.unwrap());
+        pet.set_look(Look::Classic);
+        assert!(pet.antic.is_none() && pet.idle_bag.is_empty());
+        assert_eq!(pet.tricks().len(), 14);
+    }
+    #[test]
+    fn reactions_have_distinct_transparent_frames_and_menu_entries() {
+        use std::collections::HashSet;
+        let mut frames = HashSet::new();
+        let mut labels = HashSet::new();
+        let mut pet = Pet::new(true, 11);
+        for (look, key, _) in super::super::skin::LOOKS {
+            assert!(gestures::load(look), "{key}");
+            pet.set_look(look);
+            assert!(pet.sprites.is_empty());
+            let tricks = pet.tricks();
+            assert_eq!(tricks.len(), if look == Look::Classic { 14 } else { 17 });
+            let names: HashSet<_> = tricks.iter().map(|(_, label)| *label).collect();
+            assert_eq!(names.len(), tricks.len(), "ambiguous menu for {key}");
+            for (g, name) in Gesture::ALL.into_iter().zip(gestures::labels(look)) {
+                assert!(labels.insert(name) && tricks.contains(&(Antic::Gesture(g), name)));
+                let frame = gestures::ready(look, g).unwrap();
+                assert_eq!(frame.dimensions(), (240, 240));
+                assert!(
+                    frames.insert(frame.as_raw()),
+                    "{name} duplicates another pose"
+                );
+                let visible = frame.pixels().filter(|p| p[3] > 128).count();
+                assert!((12000..54500).contains(&visible), "{key} {name}: {visible}");
+                let index = pet.scaled(Pose::Extra(g), 80).unwrap();
+                assert_eq!(pet.scaled(Pose::Extra(g), 80), Some(index));
+            }
+        }
+        assert_eq!(frames.len(), 60);
+    }
+
+    #[test]
+    fn reaction_motion_and_effects_stay_clear_of_the_status_line() {
+        let mut pet = Pet::new(true, 1);
+        let mut celebrations = std::collections::HashSet::new();
+        for (look, key, _) in super::super::skin::LOOKS {
+            pet.set_look(look);
+            let (w, h) = pet.size();
+            let [x, y, _, _] = pet.sprite_box();
+            let plate = pet.plate()[1] as usize;
+            for g in Gesture::ALL {
+                assert!(!g.visible(0.) && g.visible(0.5) && !g.visible(1.));
+                for i in 1..20 {
+                    let u = i as f32 / 20.;
+                    let (dx, dy, tilt) = g.movement(look, u);
+                    assert!(
+                        dx.abs() <= 9. && dy.abs() <= 8. && tilt.abs() <= 0.11,
+                        "{key} {g:?}"
+                    );
+                    let mut canvas = Canvas::new(w, h);
+                    pet.paint_gesture(&mut canvas, x, y, g, u);
+                    assert!(
+                        canvas.pixels[4 * w as usize * plate..]
+                            .iter()
+                            .all(|v| *v == 0),
+                        "{key} {g:?}"
+                    );
+                    assert!(
+                        canvas.pixels.iter().any(|v| *v != 0),
+                        "{key} {g:?} frame {i}"
+                    );
+                    if g == Gesture::Cheer && i == 10 {
+                        assert!(
+                            celebrations.insert(canvas.pixels),
+                            "{key} reused a celebration"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_rotates_once_per_visit_and_resets_when_changing_looks() {
+        let mut pet = Pet::new(true, 9);
+        let replies = [
+            Antic::Nuzzle,
+            Antic::Gesture(Gesture::Bashful),
+            Antic::Gesture(Gesture::Cheer),
+            Antic::Nuzzle,
+        ];
+        for expected in replies {
+            pet.set_hover(PetHit::Sprite);
+            pet.hover_since = Some(Instant::now() - Duration::from_secs(1));
+            pet.tick();
+            assert_eq!(pet.antic().unwrap().0, expected);
+            pet.antic = None;
+            assert!(!pet.set_hover(PetHit::Sprite));
+            pet.tick();
+            assert!(pet.antic.is_none() && pet.hover_since.is_none());
+            pet.set_hover(PetHit::Outside);
+        }
+        pet.set_look(Look::Tide);
+        assert_eq!(pet.hover_step, 0);
+    }
+
+    #[test]
+    fn landing_and_fourth_pat_yield_to_input_and_reduced_motion() {
+        let mut pet = Pet::new(true, 5);
+        for (look, _, _) in super::super::skin::LOOKS {
+            pet.set_look(look);
+            pet.play(Antic::Land);
+            assert_eq!(pet.gesture().unwrap().0, Gesture::Surprise);
+            pet.antic = Some((Antic::Land, Instant::now() - Duration::from_millis(440)));
+            let (g, u) = pet.gesture().unwrap();
+            assert!(g.visible(u));
+            for _ in 0..4 {
+                pet.greet();
+            }
+            assert_eq!(pet.gesture().unwrap().0, Gesture::Cheer);
+            for g in Gesture::ALL {
+                let action = Antic::Gesture(g);
+                pet.play(action);
+                pet.nudge(Nudge::Key);
+                assert!(pet.gesture().is_none());
+                pet.set_activity(Activity::Translating);
+                pet.play(action);
+                assert!(pet.gesture().is_none());
+                pet.set_activity(Activity::Idle);
+                pet.set_animations(false);
+                pet.play(action);
+                assert!(pet.gesture().is_none());
+                pet.set_animations(true);
+            }
+        }
+    }
+    #[test]
+    fn story_hover_and_triple_pat_yield_to_typing() {
+        let mut pet = Pet::new(true, 8);
+        pet.set_look(Look::Nova);
+        assert_eq!(pet.tricks().len(), 17);
+        pet.set_hover(PetHit::Sprite);
+        pet.hover_since = Some(Instant::now() - Duration::from_secs(1));
+        pet.tick();
+        assert_eq!(pet.antic().unwrap().0, Antic::Nuzzle);
+        pet.play(Antic::Story);
+        assert_eq!(pet.frame_mood(), Mood::Intro);
+        assert_eq!(routine(pet.look).pose(pet.look, 1.2), Mood::Action);
+        assert_eq!(routine(pet.look).pose(pet.look, 2.6), Mood::Finale);
+        for mood in [Mood::Success, Mood::Peek, Mood::Intro] {
+            pet.greet();
+            assert_eq!(pet.frame_mood(), mood);
+        }
+        pet.nudge(Nudge::Key);
+        assert!(pet.antic().is_none());
+        pet.set_animations(false);
+        pet.play(Antic::Story);
+        assert!(pet.antic().is_none());
+    }
+    #[test]
     fn idle_actions_keep_the_mode_line_and_come_rarely() {
         let mut pet = Pet::new(true, 9);
         assert!(pet.next_antic >= Instant::now() + Duration::from_secs(FIRST_ANTIC - 1));
@@ -1158,10 +1819,75 @@ mod tests {
         assert_eq!(pet.status(), "打盹中");
         pet.greet();
         assert_eq!(pet.status(), "嗨～");
-        // After an action ends, the next one waits at least ANTIC_PAUSE.0.
+        // Each character has her own minimum pause.
         pet.antic = Some((Antic::Hop, Instant::now() - Duration::from_secs(5)));
         pet.tick();
-        assert!(pet.next_antic >= Instant::now() + Duration::from_secs(ANTIC_PAUSE.0 - 1));
+        assert!(
+            pet.next_antic >= Instant::now() + Duration::from_secs(routine(pet.look).pause.0 - 1)
+        );
+    }
+    #[test]
+    fn pats_cycle_even_under_the_pointer_and_reset_after_a_pause() {
+        let mut pet = Pet::new(true, 7);
+        pet.set_hover(PetHit::Sprite);
+        for (line, action) in [
+            ("嗨～", Antic::Wave),
+            ("比心！", Antic::Heart),
+            ("好耶！", Antic::Wave),
+            ("好开心", Antic::Gesture(Gesture::Cheer)),
+            ("嗨～", Antic::Wave),
+        ] {
+            pet.greet();
+            assert_eq!(pet.status(), line);
+            assert_eq!(pet.antic().unwrap().0, action);
+        }
+        pet.pats.1 = Instant::now() - Duration::from_secs(2);
+        pet.greet();
+        assert_eq!(pet.status(), "嗨～");
+        pet.nudge(Nudge::Key);
+        assert!(pet.antic().is_none());
+        assert_eq!(pet.status(), "拍拍陶陶");
+    }
+    #[test]
+    fn manual_actions_yield_to_activity_collapse_and_reduced_motion() {
+        let mut pet = Pet::new(true, 1);
+        for action in [Antic::Heart, Antic::Bubbles, Antic::Land] {
+            pet.play(action);
+            assert_eq!(pet.tick_ms(), 33);
+            pet.nudge(Nudge::Key);
+            assert!(pet.antic().is_none());
+        }
+        for activity in [Activity::Translating, Activity::Failed, Activity::Done] {
+            pet.set_activity(activity);
+            pet.greet();
+            pet.play(Antic::Land);
+            assert!(pet.antic().is_none());
+        }
+        pet.set_activity(Activity::Idle);
+        pet.play(Antic::Bubbles);
+        pet.set_collapsed(true);
+        pet.play(Antic::Heart);
+        assert!(pet.antic().is_none());
+        pet.set_collapsed(false);
+        pet.play(Antic::Heart);
+        pet.set_animations(false);
+        pet.play(Antic::Land);
+        pet.greet();
+        assert!(pet.antic().is_none());
+        assert_eq!(pet.status(), "中文输入");
+        assert!(!pet.moving());
+        assert_eq!(pet.tick_ms(), 400);
+    }
+    #[test]
+    fn theme_changes_invalidate_the_cached_plate_and_avatar() {
+        let mut pet = Pet::new(false, 1);
+        for collapsed in [false, true] {
+            pet.set_collapsed(collapsed);
+            pet.theme = Theme::Paper;
+            let key = pet.frame_key();
+            pet.theme = Theme::Ink;
+            assert_ne!(pet.frame_key(), key);
+        }
     }
     #[test]
     fn three_quick_pats_make_her_hop_and_a_long_session_ends_with_a_stretch() {

@@ -11,6 +11,22 @@
 > [!NOTE]
 > 0.3.3 仍处于开发测试阶段。在 Windows 11 x64 的 ChatGPT 桌面端，已验证中文上屏和 Ctrl+Enter 草稿译英上屏。此次实测使用了适配本机 Ollama 端口的翻译程序。详见[测试记录](docs/TESTING.md)和[已知问题](docs/KNOWN-ISSUES.md)。
 
+## 看看陶陶
+
+<p align="center">
+  <img src="assets/previews/looks-chibi.gif" alt="六位手绘 Q 版女生同时表演招牌动作，随后回应摸头">
+</p>
+
+<p align="center">
+  <img src="assets/previews/looks-reactions.gif" alt="六位女生落地、害羞和开心的小表情">
+</p>
+
+<p align="center">
+  <img src="assets/previews/paper-ink-actions.gif" alt="素纸与墨夜主题下，原版陶陶挥手、比心、跳跃和吹泡泡">
+</p>
+
+动图由桌面陶陶的绘制代码导出，只展示外观和动作，不代表真实应用里的输入已验证。更多形象见[二次元女生](assets/previews/looks-portraits.gif)、[六套换装](assets/previews/looks-wardrobe.gif)和[星燃、澜汐与小棉芯](assets/previews/looks-show.gif)。
+
 ## 功能
 
 - **真正的系统输入法**：注册为 Windows 输入服务，在原应用里出拼音候选，不另开面板；不替换微软拼音，不改默认输入法。
@@ -18,7 +34,8 @@
 - **选中翻译**：选中文字按 Ctrl+Alt+T，本机翻译后 Enter 替换、Ctrl+C 复制。
 - **只用本机模型**：通过 `127.0.0.1` 上的 Ollama 翻译；普通中文、英文输入从不调用模型。
 - **热更新**：已启用加载器的普通应用会在输入空闲时检查新版本。首次启用后请重开已打开的应用。管理员应用使用加载器所在包的版本。
-- **桌面陶陶**：独立小程序，一直待在桌面上，显示中/英和输入状态，打字时跟着动，空闲时偶尔做小动作；右键可调大小。
+- **桌面陶陶** 会显示中/英和输入状态，打字时跟着动。右键可调大小、切换[素纸与墨夜主题](docs/GUIDE.md#选择主题)，也可以让她[比心或吹泡泡](assets/previews/paper-ink-actions.gif)。
+- **[陶陶形象](docs/GUIDE.md#选择陶陶形象)** 可在 6 位二次元女生与 14 款陶陶玩偶之间切换。长按后松开看[星航少女倒数升空、小画师画向日葵](assets/previews/looks-chibi.gif)。拖动松手、反复摸头和连拍四下还能看到[各自的小表情和动作](assets/previews/looks-reactions.gif)。
 
 ## 快速开始
 

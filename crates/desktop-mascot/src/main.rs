@@ -19,11 +19,14 @@ mod protocol;
 #[path = "../../native-tip/src/skin.rs"]
 #[allow(dead_code)]
 mod skin;
+#[path = "../../native-tip/src/theme.rs"]
+mod theme;
 
 use gdi::{dib, Gdi};
-use pet::{Pet, PetHit};
+use pet::{Antic, Pet, PetHit};
 use protocol::{Nudge, Report};
 use std::{cell::Cell, sync::OnceLock, time::Instant};
+use theme::{read_value, STATE_KEY};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -41,7 +44,9 @@ use windows_sys::Win32::{
 };
 
 const MUTEX: &str = "Local\\ClayIME.DesktopMascot";
-const STATE_KEY: &str = "Software\\ClayIME\\DesktopMascot";
+const MENU_THEME: usize = 20;
+const MENU_PLAY: usize = 30;
+const MENU_LOOK: usize = 60;
 const MENU_COLLAPSE: usize = 1;
 const MENU_QUIET: usize = 2;
 const MENU_EXIT: usize = 3;
@@ -97,31 +102,6 @@ fn settings() -> Option<&'static serde_json::Value> {
         })
         .as_ref()
 }
-/// `"theme": "light" | "dark" | "auto"` (default: follow Windows app mode).
-fn dark_theme() -> bool {
-    match settings().and_then(|s| s["theme"].as_str()) {
-        Some("light") => false,
-        Some("dark") => true,
-        _ => {
-            let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-            let name = wide("AppsUseLightTheme");
-            let mut value: u32 = 1;
-            let mut size = std::mem::size_of::<u32>() as u32;
-            unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    key.as_ptr(),
-                    name.as_ptr(),
-                    RRF_RT_REG_DWORD,
-                    std::ptr::null_mut(),
-                    &mut value as *mut u32 as *mut _,
-                    &mut size,
-                ) == 0
-                    && value == 0
-            }
-        }
-    }
-}
 fn system_animations() -> bool {
     let mut enabled: i32 = 1;
     unsafe {
@@ -138,25 +118,6 @@ fn system_animations() -> bool {
             .unwrap_or(true)
 }
 
-/// Where she was left (bottom-right corner, screen pixels), collapsed or not,
-/// quiet mode.
-fn read_value(name: &str) -> Option<u32> {
-    let (key, name) = (wide(STATE_KEY), wide(name));
-    let mut value = 0u32;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    (unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            &mut value as *mut u32 as *mut _,
-            &mut size,
-        )
-    } == 0)
-        .then_some(value)
-}
 fn write_value(name: &str, value: u32) {
     let (key, name) = (wide(STATE_KEY), wide(name));
     unsafe {
@@ -172,6 +133,7 @@ fn write_value(name: &str, value: u32) {
 }
 
 struct Press {
+    since: Instant,
     hit: PetHit,
     cursor: POINT,
     /// Window bottom-right when the button went down.
@@ -235,13 +197,16 @@ fn main() {
                 return;
             }
         }
-        skin::warm_sprites_in_background();
+        let look = theme::current_look();
+        skin::warm_sprites_in_background(look);
+        pet::gestures::warm(look);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1)
             ^ ((std::process::id() as u64) << 32);
         let mut pet = Pet::new(system_animations() && read_value("Quiet") != Some(1), seed);
+        pet.set_look(look);
         pet.collapsed = read_value("Collapsed").is_some_and(|v| v != 0);
         let app = Box::into_raw(Box::new(App {
             pet,
@@ -613,7 +578,14 @@ unsafe fn paint(app: &mut App, force: bool) {
         .is_none_or(|at| at.elapsed().as_secs() >= 2)
     {
         app.theme_checked = Some(Instant::now());
-        app.pet.dark = dark_theme();
+        app.pet.theme = theme::current();
+        let look = theme::current_look();
+        if look != app.pet.look() {
+            skin::warm_sprites_in_background(look);
+            pet::gestures::warm(look);
+            app.pet.set_look(look);
+            place(app);
+        }
     }
     let key = app.pet.frame_key();
     if !force && app.painted == Some(key) {
@@ -662,10 +634,12 @@ unsafe fn dropped(app: &mut App) {
     write_value("Right", app.corner.x as u32);
     write_value("Bottom", app.corner.y as u32);
     place(app);
+    app.pet.play(Antic::Land);
     paint(app, true);
+    SetTimer(app.hwnd, 1, app.pet.tick_ms(), None);
 }
 unsafe fn collapse(app: &mut App, collapsed: bool) {
-    app.pet.collapsed = collapsed;
+    app.pet.set_collapsed(collapsed);
     app.pet.hovered = None;
     write_value("Collapsed", collapsed as u32);
     place(app);
@@ -686,9 +660,60 @@ unsafe fn menu(app: &mut App) {
     let fullscreen_text = wide("全屏时也显示（看视频、玩游戏时不躲开）");
     let exit_text = wide("退出桌面陶陶（下次登录再出现）");
     AppendMenuW(menu, MF_STRING, MENU_COLLAPSE, collapse_text.as_ptr());
+    let looks = CreatePopupMenu();
+    if !looks.is_null() {
+        let chosen = read_value(theme::LOOK_VALUE).unwrap_or(0);
+        let check = |id| MF_STRING | if id == chosen { MF_CHECKED } else { 0 };
+        AppendMenuW(
+            looks,
+            check(0),
+            MENU_LOOK,
+            wide("使用配置文件（默认）").as_ptr(),
+        );
+        for (title, portrait) in [("二次元角色", true), ("陶陶玩偶", false)] {
+            let group = CreatePopupMenu();
+            if group.is_null() {
+                continue;
+            }
+            for &(look, _, label) in &skin::LOOKS {
+                if look.portrait() != portrait {
+                    continue;
+                }
+                if matches!(look, skin::Look::Gpt | skin::Look::Minto) {
+                    AppendMenuW(group, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                AppendMenuW(
+                    group,
+                    check(look as u32),
+                    MENU_LOOK + look as usize,
+                    wide(label).as_ptr(),
+                );
+            }
+            AppendMenuW(looks, MF_POPUP, group as usize, wide(title).as_ptr());
+        }
+        AppendMenuW(menu, MF_POPUP, looks as usize, wide("陶陶形象").as_ptr());
+    }
+    let tricks = app.pet.tricks();
+    let play = CreatePopupMenu();
+    if !play.is_null() {
+        for (i, (action, label)) in tricks.iter().enumerate() {
+            if *action == Antic::Story {
+                AppendMenuW(play, MF_SEPARATOR, 0, std::ptr::null());
+            }
+            AppendMenuW(play, MF_STRING, MENU_PLAY + i, wide(label).as_ptr());
+        }
+        AppendMenuW(
+            menu,
+            MF_POPUP | if app.pet.can_play() { 0 } else { MF_GRAYED },
+            play as usize,
+            wide("和陶陶互动").as_ptr(),
+        );
+    }
     AppendMenuW(
         menu,
-        MF_STRING | if app.pet.animations { 0 } else { MF_CHECKED },
+        MF_STRING
+            | if app.pet.animations { 0 } else { MF_CHECKED }
+            | if system_animations() { 0 } else { MF_GRAYED },
         MENU_QUIET,
         quiet_text.as_ptr(),
     );
@@ -698,6 +723,19 @@ unsafe fn menu(app: &mut App) {
         MENU_FULLSCREEN,
         fullscreen_text.as_ptr(),
     );
+    let themes = CreatePopupMenu();
+    if !themes.is_null() {
+        let (selected, _, _) = theme::choice(read_value(theme::THEME_VALUE));
+        for (id, label, _) in theme::CHOICES {
+            AppendMenuW(
+                themes,
+                MF_STRING | if id == selected { MF_CHECKED } else { 0 },
+                MENU_THEME + id as usize,
+                wide(label).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, MF_POPUP, themes as usize, wide("主题").as_ptr());
+    }
     let sizes = CreatePopupMenu();
     if !sizes.is_null() {
         for (command, percent, label) in SIZES {
@@ -744,14 +782,33 @@ unsafe fn menu(app: &mut App) {
             paint(app, true);
         }
         MENU_QUIET => {
-            app.pet.animations = !app.pet.animations;
-            write_value("Quiet", (!app.pet.animations) as u32);
+            let quiet = app.pet.animations;
+            app.pet.set_animations(!quiet && system_animations());
+            write_value("Quiet", quiet as u32);
             paint(app, true);
+        }
+        id if (MENU_LOOK..=MENU_LOOK + skin::LOOKS.len()).contains(&id) => {
+            write_value(theme::LOOK_VALUE, (id - MENU_LOOK) as u32);
+            app.theme_checked = None;
+            paint(app, true);
+        }
+        id if (MENU_PLAY..MENU_PLAY + tricks.len()).contains(&id) => {
+            app.pet.play(tricks[id - MENU_PLAY].0);
+            paint(app, true);
+            SetTimer(app.hwnd, 1, app.pet.tick_ms(), None);
         }
         MENU_FULLSCREEN => {
             app.over_fullscreen = !app.over_fullscreen;
             write_value("OverFullScreen", app.over_fullscreen as u32);
             follow_foreground(app);
+        }
+        id if theme::CHOICES
+            .iter()
+            .any(|c| MENU_THEME + c.0 as usize == id) =>
+        {
+            write_value(theme::THEME_VALUE, (id - MENU_THEME) as u32);
+            app.theme_checked = None;
+            paint(app, true);
         }
         MENU_EXIT => {
             DestroyWindow(app.hwnd);
@@ -925,6 +982,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let mut cursor = POINT { x: 0, y: 0 };
             GetCursorPos(&mut cursor);
             app.pressed = Some(Press {
+                since: Instant::now(),
                 hit: app.pet.hit_test(x, y),
                 cursor,
                 origin: app.corner,
@@ -955,6 +1013,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 // The app in front does not use this input method.
                 PetHit::Badge => app.pet.greet(),
                 PetHit::Sprite if app.pet.collapsed => collapse(app, false),
+                PetHit::Sprite if press.since.elapsed().as_millis() >= 650 => {
+                    app.pet.play(Antic::Story);
+                }
                 PetHit::Sprite => app.pet.greet(),
                 PetHit::Collapse => collapse(app, true),
                 _ => (),
@@ -975,6 +1036,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             Some(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if msg == WM_SETTINGCHANGE {
+                app.pet
+                    .set_animations(system_animations() && read_value("Quiet") != Some(1));
+            }
             if app.visible {
                 place(app);
                 paint(app, true);

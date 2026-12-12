@@ -2,12 +2,12 @@
 //! mascot animation. No Win32 in this file: the window (candidate_ui.rs) supplies
 //! a GDI `TextRaster`, and the same paint path can be rendered off-Windows for
 //! visual review. Pixels are premultiplied BGRA.
+#[path = "looks.rs"]
+mod looks;
 use image::{imageops::FilterType, RgbaImage};
+pub use looks::{Look, LOOKS};
 use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        OnceLock,
-    },
+    sync::{atomic::Ordering, OnceLock},
     time::Instant,
 };
 
@@ -59,6 +59,62 @@ pub const DARK: Palette = Palette {
     chip_zh: [62, 54, 50],
     chip_tr: [98, 56, 36],
 };
+
+// Warm, nearly neutral paper and graphite. The accent also carries small
+// type, so the brighter terracotta is reserved for the dark background.
+const PAPER: Palette = Palette {
+    ink: [44, 42, 38],
+    ink_soft: [85, 81, 74],
+    ink_faint: [108, 103, 94],
+    accent: [161, 66, 36],
+    notice: [161, 48, 37],
+    paper: [250, 249, 245],
+    edge: [217, 213, 203],
+    pill: [249, 227, 214],
+    hover: [238, 235, 227],
+    shadow: [59, 50, 39],
+    shadow_alpha: 0.0023,
+    chip_zh: [236, 233, 224],
+    chip_tr: [249, 227, 214],
+};
+const INK: Palette = Palette {
+    ink: [247, 245, 237],
+    ink_soft: [222, 218, 207],
+    ink_faint: [188, 183, 171],
+    accent: [255, 173, 134],
+    notice: [255, 155, 137],
+    paper: [38, 38, 36],
+    edge: [78, 77, 71],
+    pill: [86, 57, 45],
+    hover: [57, 56, 52],
+    shadow: [0, 0, 0],
+    shadow_alpha: 0.0055,
+    chip_zh: [63, 62, 57],
+    chip_tr: [86, 57, 45],
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Theme {
+    Light,
+    Dark,
+    Paper,
+    Ink,
+}
+
+impl Theme {
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Self::Light => &LIGHT,
+            Self::Dark => &DARK,
+            Self::Paper => &PAPER,
+            Self::Ink => &INK,
+        }
+    }
+
+    pub fn stationery(self) -> bool {
+        matches!(self, Self::Paper | Self::Ink)
+    }
+}
 
 // Geometry in DIPs (scaled by monitor DPI).
 const MARGIN: f32 = 10.0; // transparent space for the soft shadow
@@ -125,6 +181,7 @@ pub enum InputMode {
     English,
     Translate,
 }
+#[allow(dead_code)] // Some poses are only requested by desktop Taotao.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mood {
     Peek,
@@ -132,6 +189,12 @@ pub enum Mood {
     Thinking,
     Success,
     SuccessWave,
+    Heart,
+    Nap,
+    // The three beats of a look's signature routine.
+    Intro,
+    Action,
+    Finale,
 }
 #[derive(Clone, Copy)]
 pub struct Preferences {
@@ -333,6 +396,12 @@ impl Motion {
         self.live()
             .any(|(t, reaction, _)| reaction == Reaction::Erase && t < 0.18)
     }
+    /// A new keystroke immediately takes precedence over a pick or commit.
+    pub fn celebrating(&self) -> bool {
+        self.kicks.last().is_some_and(|(at, reaction, _)| {
+            matches!(reaction, Reaction::Pick | Reaction::Commit) && at.elapsed().as_millis() < 380
+        })
+    }
     /// Progress (0..1) of the latest glance, for desktop Taotao's badge ring.
     #[allow(dead_code)]
     pub fn glance(&self) -> Option<f32> {
@@ -404,8 +473,6 @@ static THINK: OnceLock<Option<RgbaImage>> = OnceLock::new();
 static BLINK: OnceLock<Option<RgbaImage>> = OnceLock::new();
 static SUCCESS: OnceLock<Option<RgbaImage>> = OnceLock::new();
 static WAVE: OnceLock<Option<RgbaImage>> = OnceLock::new();
-/// 0 = idle, 1 = decoding, 2 = ready, 3 = failed.
-pub static WARM_STATE: AtomicU8 = AtomicU8::new(0);
 fn sprite_cell(mood: Mood) -> &'static OnceLock<Option<RgbaImage>> {
     match mood {
         Mood::Peek => &PEEK,
@@ -413,6 +480,8 @@ fn sprite_cell(mood: Mood) -> &'static OnceLock<Option<RgbaImage>> {
         Mood::Thinking => &THINK,
         Mood::Success => &SUCCESS,
         Mood::SuccessWave => &WAVE,
+        Mood::Heart | Mood::Nap => &BLINK,
+        Mood::Intro | Mood::Action | Mood::Finale => &PEEK,
     }
 }
 fn sprite_bytes(mood: Mood) -> &'static [u8] {
@@ -422,6 +491,8 @@ fn sprite_bytes(mood: Mood) -> &'static [u8] {
         Mood::Thinking => include_bytes!("../../../assets/mascot/taotao-thinking-v1.png"),
         Mood::Success => include_bytes!("../../../assets/mascot/taotao-success-v1.png"),
         Mood::SuccessWave => include_bytes!("../../../assets/mascot/taotao-success-wave-v1.png"),
+        Mood::Heart | Mood::Nap => sprite_bytes(Mood::Blink),
+        Mood::Intro | Mood::Action | Mood::Finale => sprite_bytes(Mood::Peek),
     }
 }
 fn decode_sprite(mood: Mood) -> Result<RgbaImage, image::ImageError> {
@@ -486,12 +557,11 @@ fn ready_image(cell: &OnceLock<Option<RgbaImage>>) -> Option<&RgbaImage> {
 pub fn sprite_ready(mood: Mood) -> Option<&'static RgbaImage> {
     ready_image(sprite_cell(mood))
 }
-pub fn warmup_pending() -> bool {
-    WARM_STATE.load(Ordering::Acquire) == 1
-}
-/// Decode all frames on a background thread. The caller pins its module first.
-pub fn warm_sprites_in_background() {
-    if WARM_STATE
+/// Decode only the selected look. The caller pins its module first.
+/// Per look: 0 = idle, 1 = decoding, 2 = ready, 3 = failed.
+pub fn warm_sprites_in_background(look: Look) {
+    let state = look.state();
+    if state
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -499,8 +569,11 @@ pub fn warm_sprites_in_background() {
     }
     if std::thread::Builder::new()
         .name("taotao-sprite-warmup".into())
-        .spawn(|| {
+        .spawn(move || {
             let result = std::panic::catch_unwind(|| {
+                if look != Look::Classic {
+                    return look.load_sheet();
+                }
                 for mood in [
                     Mood::Peek,
                     Mood::Thinking,
@@ -508,14 +581,23 @@ pub fn warm_sprites_in_background() {
                     Mood::Blink,
                     Mood::SuccessWave,
                 ] {
-                    sprite_cell(mood).get_or_init(|| decode_sprite(mood).ok());
+                    if sprite_cell(mood)
+                        .get_or_init(|| decode_sprite(mood).ok())
+                        .is_none()
+                    {
+                        return false;
+                    }
                 }
+                true
             });
-            WARM_STATE.store(if result.is_ok() { 2 } else { 3 }, Ordering::Release);
+            state.store(
+                if matches!(result, Ok(true)) { 2 } else { 3 },
+                Ordering::Release,
+            );
         })
         .is_err()
     {
-        WARM_STATE.store(3, Ordering::Release);
+        state.store(3, Ordering::Release);
     }
 }
 
@@ -913,8 +995,8 @@ pub struct Skin {
     pub input_mode: InputMode,
     pub mode_hint: bool,
     pub error_hint: bool,
-    /// Follow Windows dark app mode.
-    pub dark: bool,
+    pub theme: Theme,
+    look: Look,
     /// settings.json "commit_on_select": Space outputs Chinese at once instead
     /// of adding it to the draft.
     pub direct_commit: bool,
@@ -948,7 +1030,8 @@ impl Skin {
             input_mode: InputMode::Chinese,
             mode_hint: false,
             error_hint: false,
-            dark: false,
+            theme: Theme::Light,
+            look: Look::Classic,
             direct_commit: false,
             hovered: None,
             selection: None,
@@ -958,6 +1041,12 @@ impl Skin {
             sprites: vec![],
             layer_a: None,
             layer_b: None,
+        }
+    }
+    pub fn set_look(&mut self, look: Look) {
+        if self.look != look {
+            self.look = look;
+            self.sprites.clear();
         }
     }
     /// React to what the user just did (no-op with animations off).
@@ -970,11 +1059,7 @@ impl Skin {
         self.selection.is_none() && (self.mood != Mood::Peek || self.mode_hint)
     }
     fn palette(&self) -> &'static Palette {
-        if self.dark {
-            &DARK
-        } else {
-            &LIGHT
-        }
+        self.theme.palette()
     }
     fn selection_pending(&self) -> bool {
         self.selection.as_ref().is_some_and(SelectionView::pending)
@@ -1013,6 +1098,15 @@ impl Skin {
             Hit::Panel | Hit::Outside => None,
         };
         let changed = hovered != self.hovered;
+        // A single glance as the pointer enters the choices. Sliding along
+        // a row must not stack a reaction for every cell crossed.
+        if self.hovered.is_none()
+            && hovered.is_some()
+            && self.mood == Mood::Peek
+            && self.motion.glance().is_none()
+        {
+            self.react(Reaction::Glance);
+        }
         self.hovered = hovered;
         changed
     }
@@ -1039,7 +1133,7 @@ impl Skin {
         self.prefs.animations
             || self.hold_seconds().is_some()
             || self.mood == Mood::Thinking
-            || (self.prefs.mascot && warmup_pending())
+            || (self.prefs.mascot && self.look.state().load(Ordering::Acquire) == 1)
     }
     fn fade(&self) -> f32 {
         match self.hold_seconds() {
@@ -1140,7 +1234,12 @@ impl Skin {
         let sprite_w = p(if compact { SPRITE_W_COMPACT } else { SPRITE_W }).round();
         let top_space = if mascot {
             let room = if self.prefs.animations { HOP_ROOM } else { 0.0 };
-            (sprite_w * SPRITE_ASPECT * (1.0 - SPRITE_REST) + p(4.0 + room)).ceil()
+            let rest = if self.look.portrait() {
+                0.0
+            } else {
+                SPRITE_REST
+            };
+            (sprite_w * SPRITE_ASPECT * (1.0 - rest) + p(4.0 + room)).ceil()
         } else {
             p(6.0).ceil()
         };
@@ -1464,10 +1563,17 @@ impl Skin {
             return canvas;
         }
         let translate = self.input_mode == InputMode::Translate;
+        let solid = self.theme.stationery() && self.input_mode == InputMode::Chinese;
         canvas.round(
             g.chip,
             p(6.0),
-            if translate { c.chip_tr } else { c.chip_zh },
+            if solid {
+                c.accent
+            } else if translate {
+                c.chip_tr
+            } else {
+                c.chip_zh
+            },
             1.0,
         );
         let [cl, ct, cr, cb] = g.chip;
@@ -1476,7 +1582,13 @@ impl Skin {
             g.chip_text,
             [cl as i32, ct as i32, cr as i32, cb as i32],
             px(CHIP_PX),
-            if translate { c.accent } else { c.ink_soft },
+            if solid {
+                c.paper
+            } else if translate {
+                c.accent
+            } else {
+                c.ink_soft
+            },
             false,
             true,
         );
@@ -1646,17 +1758,45 @@ impl Skin {
         for (index, cell) in g.cells.iter().enumerate() {
             let selected = index == highlighted;
             let label_left = cell.left + p(CELL_PAD);
+            let number_left = if self.theme.stationery() {
+                (label_left - p(1.5)).round()
+            } else {
+                label_left
+            };
+            // Keep the key number anchored to its text as the wider wash
+            // slides underneath. No change to measurement or hit boxes.
+            let keycap = self.theme.stationery() && selected;
+            if keycap {
+                let mid = (g.row2.0 + g.row2.1) * 0.5;
+                canvas.round(
+                    [
+                        number_left - p(3.5),
+                        mid - p(9.0),
+                        number_left + cell.label_w + p(3.0),
+                        mid + p(9.0),
+                    ],
+                    p(4.5),
+                    c.accent,
+                    1.0,
+                );
+            }
             raster.draw(
                 &mut canvas,
                 &(index + 1).to_string(),
                 [
-                    label_left as i32,
+                    number_left as i32,
                     g.row2.0 as i32,
-                    (label_left + cell.label_w + p(1.0)) as i32,
+                    (number_left + cell.label_w + p(1.0)) as i32,
                     g.row2.1 as i32,
                 ],
                 px(LABEL_PX),
-                if selected { c.accent } else { c.ink_faint },
+                if keycap {
+                    c.paper
+                } else if selected {
+                    c.accent
+                } else {
+                    c.ink_faint
+                },
                 false,
                 false,
             );
@@ -1671,7 +1811,7 @@ impl Skin {
                     g.row2.1 as i32,
                 ],
                 px(CAND_PX),
-                if selected { c.accent } else { c.ink },
+                if selected && !keycap { c.accent } else { c.ink },
                 false,
                 false,
             );
@@ -1688,15 +1828,12 @@ impl Skin {
             return true;
         }
         // Never wait for an in-progress decoder on a TSF/UI thread.
-        let Some(original) = sprite_ready(mood) else {
+        let Some(original) = self.look.ready(mood) else {
             return false;
         };
         let height = (original.height() as f32 * width as f32 / original.width() as f32)
             .round()
             .max(1.0) as u32;
-        if self.sprites.len() >= 10 {
-            self.sprites.clear();
-        }
         self.sprites.push((
             mood,
             width,
@@ -1803,8 +1940,23 @@ impl Skin {
             }
         }
         if self.prefs.mascot {
-            let width = self.geom.sprite_w;
-            let frame_mood = if self.mood == Mood::Peek
+            // Keep both frames alive until the wave has been composited.
+            if self.sprites.len() >= 10 {
+                self.sprites.clear();
+            }
+            let width = if self.look == Look::Classic {
+                self.geom.sprite_w
+            } else {
+                // Square costume tiles include the headwear and hands.
+                (self.geom.sprite_w as f32 * SPRITE_ASPECT).round() as u32
+            };
+            let frame_mood = if self.look != Look::Classic
+                && self.mood == Mood::Peek
+                && self.prefs.animations
+                && self.motion.celebrating()
+            {
+                Mood::Heart
+            } else if self.mood == Mood::Peek
                 && self.prefs.animations
                 && (((elapsed % 4.2) > 3.80 && (elapsed % 4.2) < 3.94) || self.motion.wincing())
             {
@@ -1813,7 +1965,8 @@ impl Skin {
                 self.mood
             };
             let has_frame = self.scaled_sprite(frame_mood, width);
-            let has_wave = self.mood == Mood::Success
+            let has_wave = self.look == Look::Classic
+                && self.mood == Mood::Success
                 && self.prefs.animations
                 && self.scaled_sprite(Mood::SuccessWave, width);
             if has_frame {
@@ -1833,8 +1986,12 @@ impl Skin {
                 let left = (card_right - image.width() as f32 - p(10.0)).round();
                 let rest = card_top + image.height() as f32 * SPRITE_REST;
                 // Never above the window: her head would be cut off.
-                let bottom = (rest + bob - p(self.motion.lift()))
-                    .max(image.height() as f32 * self.motion.squash());
+                let bottom = if self.look.portrait() {
+                    card_top
+                } else {
+                    (rest + bob - p(self.motion.lift()))
+                        .max(image.height() as f32 * self.motion.squash())
+                };
                 let wave = has_wave.then(|| {
                     &self
                         .sprites
@@ -1856,6 +2013,22 @@ impl Skin {
                 // Sparkles by her head, on the side facing the candidates.
                 let head_x = left + image.width() as f32 * 0.22;
                 let head_y = bottom - image.height() as f32 * 0.78;
+                if self.mood == Mood::Thinking && self.theme.stationery() {
+                    // A quiet travelling ellipsis in the empty space above
+                    // the card, clear of both the title and the mascot.
+                    for i in 0..3 {
+                        let phase = elapsed * 5.0 - i as f32 * 0.85;
+                        let rise = if self.prefs.animations {
+                            phase.sin().max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let x = left - p(7.0 + (2 - i) as f32 * 7.0);
+                        let y = card_top - p(10.0 + 3.0 * rise);
+                        let r = p(2.0);
+                        canvas.round([x - r, y - r, x + r, y + r], r, c.accent, 0.7 + 0.3 * rise);
+                    }
+                }
                 for sparkle in self.motion.sparkles() {
                     canvas.sparkle(
                         head_x + p(sparkle.dx),
@@ -1902,14 +2075,22 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.text = "拼音服务未就绪".into();
             skin.status = "稍后重试，或 Shift 切到英文".into();
         }
-        "thinking" => {
+        "thinking" | "thinking-ink" => {
+            if scenario == "thinking-ink" {
+                skin.theme = Theme::Ink;
+            }
             skin.mood = Mood::Thinking;
             skin.input_mode = InputMode::Translate;
             skin.since = Instant::now() - std::time::Duration::from_secs(3);
         }
         "success" => skin.mood = Mood::Success,
-        "selection" | "selection-dark" => {
-            skin.dark = scenario.ends_with("dark");
+        "selection" | "selection-dark" | "selection-paper" | "selection-ink" => {
+            skin.theme = match scenario {
+                "selection-dark" => Theme::Dark,
+                "selection-paper" => Theme::Paper,
+                "selection-ink" => Theme::Ink,
+                _ => Theme::Light,
+            };
             skin.selection = Some(SelectionView {
                 source: "请把会议纪要整理好，明天上午发给全组同事确认。".into(),
                 to_chinese: false,
@@ -1993,7 +2174,12 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.has_next_page = true;
         }
         _ => {
-            skin.dark = scenario == "dark";
+            skin.theme = match scenario {
+                "dark" => Theme::Dark,
+                "paper" => Theme::Paper,
+                "ink" => Theme::Ink,
+                _ => Theme::Light,
+            };
             skin.hovered = (scenario == "dark").then_some(Hit::Candidate(2));
             skin.prefs.hints = scenario != "minimal";
             skin.text = "ni hao".into();
@@ -2017,6 +2203,42 @@ mod tests {
     use super::*;
     /// Monospace stand-in so geometry is testable without a font.
     struct Mono;
+    #[test]
+    fn costumes_have_nine_distinct_frames_and_switch_without_stale_pixels() {
+        let mut strip = preview_skin("candidate", 1.0);
+        strip.prefs.animations = false;
+        let mut previous = Vec::new();
+        for (look, key, _) in LOOKS.into_iter().skip(1) {
+            assert!(look.load_sheet(), "{key}");
+            let mut seen = std::collections::HashSet::new();
+            for mood in [
+                Mood::Peek,
+                Mood::Blink,
+                Mood::Thinking,
+                Mood::Success,
+                Mood::Heart,
+                Mood::Nap,
+                Mood::Intro,
+                Mood::Action,
+                Mood::Finale,
+            ] {
+                let tile = look.ready(mood).unwrap();
+                assert_eq!(tile.dimensions(), (240, 240));
+                assert!(tile.pixels().any(|p| p[3] == 0), "{key} {mood:?}");
+                // Downsampling translucent inks may leave no exact 255s.
+                let solid = tile.pixels().filter(|p| p[3] >= 240).count();
+                assert!(solid > tile.as_raw().len() / 16, "{key} {mood:?} ({solid})");
+                assert!(seen.insert(tile.as_raw()), "{key} {mood:?}");
+            }
+            strip.set_look(look);
+            assert!(strip.sprites.is_empty());
+            strip.layout(&mut Mono, 1920);
+            let pixels = strip.paint(&mut Mono).pixels;
+            assert!(!strip.sprites.is_empty());
+            assert!(pixels != previous, "{key}");
+            previous = pixels;
+        }
+    }
     impl TextRaster for Mono {
         fn measure(&mut self, value: &str, px: i32, _bold: bool) -> i32 {
             value
@@ -2078,6 +2300,71 @@ mod tests {
         assert!(!skin.set_hover(Hit::Candidate(1)));
         assert!(skin.set_hover(Hit::Panel));
         assert_eq!(skin.hovered, None);
+    }
+    #[test]
+    fn hovering_choices_glances_once_per_entry_and_respects_preferences() {
+        for (animations, mascot) in [(true, true), (false, true), (true, false)] {
+            let mut strip = preview_skin("ink", 1.0);
+            strip.prefs.animations = animations;
+            strip.prefs.mascot = mascot;
+            strip.set_hover(Hit::Candidate(1));
+            strip.set_hover(Hit::Panel); // narrow gap between cells
+            strip.set_hover(Hit::Candidate(2));
+            strip.set_hover(Hit::NextPage);
+            assert_eq!(strip.motion.kicks.len(), usize::from(animations && mascot));
+            assert_eq!(strip.highlighted, 0);
+        }
+    }
+    #[test]
+    fn themes_change_pixels_without_moving_candidate_or_arrow_targets() {
+        for scale in [1.0, 1.5, 2.0] {
+            let mut strip = preview_skin("candidate", scale);
+            strip.prefs.mascot = false;
+            let size = strip.layout(&mut Mono, 1920);
+            let y = ((strip.geom.row2.0 + strip.geom.row2.1) * 0.5) as i32;
+            let hits = |s: &Skin| (0..size.0).map(|x| s.hit_test(x, y)).collect::<Vec<_>>();
+            let expected = hits(&strip);
+            let mut pixels = strip.paint(&mut Mono).pixels;
+            for theme in [Theme::Paper, Theme::Ink] {
+                strip.theme = theme;
+                assert_eq!(strip.layout(&mut Mono, 1920), size);
+                assert_eq!(hits(&strip), expected);
+                let next = strip.paint(&mut Mono).pixels;
+                assert!(pixels != next);
+                pixels = next;
+            }
+        }
+    }
+    #[test]
+    fn paper_and_ink_keep_small_labels_legible() {
+        fn luminance(rgb: [u8; 3]) -> f32 {
+            let [r, g, b] = rgb.map(|v| {
+                let x = f32::from(v) / 255.0;
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        for c in [PAPER, INK] {
+            for (a, b) in [
+                (c.paper, c.accent),
+                (c.ink_faint, c.paper),
+                (c.ink_faint, c.hover),
+                (c.ink_faint, c.pill),
+                (c.accent, c.chip_tr),
+                (c.ink_soft, c.chip_zh),
+                (c.notice, c.paper),
+            ] {
+                let (x, y) = (luminance(a), luminance(b));
+                assert!(
+                    (x.max(y) + 0.05) / (x.min(y) + 0.05) >= 4.5,
+                    "{a:?} on {b:?}"
+                );
+            }
+        }
     }
     #[test]
     fn selection_card_grows_with_the_result_and_offers_replace() {
