@@ -12,6 +12,10 @@ mod skin;
 
 use gdi::Gdi;
 use image::{imageops::overlay, Rgba, RgbaImage};
+use pet::{
+    gestures::{self, Gesture},
+    Antic,
+};
 use skin::{Canvas, Mood, Theme};
 use skin::{Look, TextRaster, LOOKS};
 
@@ -24,7 +28,7 @@ fn place(sheet: &mut RgbaImage, canvas: Canvas, x: i64, bottom: i64) {
     overlay(sheet, &pixels, x, bottom - canvas.height as i64);
 }
 
-fn animate(path: &str, cast: &[Look]) -> image::ImageResult<()> {
+fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()> {
     use image::{
         codecs::gif::{GifEncoder, Repeat},
         Delay, Frame,
@@ -35,6 +39,7 @@ fn animate(path: &str, cast: &[Look]) -> image::ImageResult<()> {
     if !story {
         skin::sprite(Mood::Success);
         skin::sprite(Mood::SuccessWave);
+        assert!(gestures::load(Look::Classic));
     }
     let height: u32 = if story { 236 } else { 200 };
     let count = cast.len().max(2);
@@ -52,6 +57,9 @@ fn animate(path: &str, cast: &[Look]) -> image::ImageResult<()> {
         let mut pet = pet::preview_pet(if dark { "ink" } else { "paper" }, 1.5);
         if let Some(&look) = cast.get(i) {
             assert!(look.load_sheet());
+            if reactions {
+                assert!(gestures::load(look));
+            }
             pet.set_look(look);
         }
         if dark {
@@ -74,9 +82,12 @@ fn animate(path: &str, cast: &[Look]) -> image::ImageResult<()> {
         std::thread::sleep(Duration::from_millis(i * delay).saturating_sub(start.elapsed()));
         if story {
             for (pet, _, _) in &mut actors {
-                match i {
-                    5 => pet.play(pet::Antic::Story),
-                    68 => pet.play(pet::Antic::Nuzzle),
+                match (reactions, i) {
+                    (true, 4) => pet.play(Antic::Land),
+                    (true, 21) => pet.play(Antic::Gesture(Gesture::Bashful)),
+                    (true, 55) => pet.play(Antic::Gesture(Gesture::Cheer)),
+                    (false, 5) => pet.play(Antic::Story),
+                    (false, 68) => pet.play(Antic::Nuzzle),
                     _ => {}
                 }
                 pet.tick();
@@ -199,11 +210,61 @@ fn pairs(path: &str) -> image::ImageResult<()> {
     sheet.save(path)
 }
 
+// Each cell uses the same packed sprites and menu labels as the app.
+fn expressions(path: &str) -> image::ImageResult<()> {
+    let mut sheet = RgbaImage::from_pixel(1680, 1100, PAPER_BG);
+    for (i, (look, _, label)) in LOOKS.into_iter().enumerate() {
+        let (col, row) = (i % 4, i / 4);
+        let dark = (col + row) % 2 == 1;
+        let theme = if dark { Theme::Ink } else { Theme::Paper };
+        let mut card = RgbaImage::from_pixel(420, 220, if dark { INK_BG } else { PAPER_BG });
+        let mut caption = Canvas::new(420, 220);
+        Gdi.draw(
+            &mut caption,
+            label,
+            [4, 6, 416, 40],
+            21,
+            theme.palette().ink,
+            true,
+            true,
+        );
+        let mut pet = pet::Pet::new(true, 1);
+        pet.set_look(look);
+        assert!(gestures::load(look));
+        let mut slot = 0;
+        for (action, name) in pet.tricks() {
+            let Antic::Gesture(g) = action else {
+                continue;
+            };
+            let x = 140 * slot;
+            let frame = gestures::ready(look, g).unwrap();
+            let tile =
+                image::imageops::resize(frame, 128, 128, image::imageops::FilterType::Lanczos3);
+            overlay(&mut card, &tile, i64::from(x) + 6, 44);
+            Gdi.draw(
+                &mut caption,
+                name,
+                [x, 174, x + 140, 210],
+                17,
+                theme.palette().accent,
+                false,
+                true,
+            );
+            slot += 1;
+        }
+        assert_eq!(slot, 3);
+        place(&mut card, caption, 0, 220);
+        overlay(&mut sheet, &card, col as i64 * 420, row as i64 * 220);
+    }
+    sheet.save(path)
+}
+
 fn main() -> image::ImageResult<()> {
     let path = std::env::args().nth(1).expect("output PNG or GIF path");
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
-            "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto]),
+            "expressions" => return expressions(&path),
+            "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto], false),
             "portraits" => {
                 return animate(
                     &path,
@@ -214,7 +275,7 @@ fn main() -> image::ImageResult<()> {
                         Look::Tide,
                         Look::Kite,
                         Look::Maple,
-                    ],
+                    ], false,
                 )
             }
             "wardrobe" => {
@@ -227,10 +288,10 @@ fn main() -> image::ImageResult<()> {
                         Look::Dj,
                         Look::Cake,
                         Look::Panda,
-                    ],
+                    ], false,
                 )
             }
-            "chibi" => {
+            "chibi" | "reactions" => {
                 return animate(
                     &path,
                     &[
@@ -240,14 +301,14 @@ fn main() -> image::ImageResult<()> {
                         Look::DeepSeek,
                         Look::Qwen,
                         Look::Claude,
-                    ],
+                    ], group == "reactions",
                 )
             }
             "pairs" => return pairs(&path),
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, or show"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions or reactions"),
         };
         return gallery(&path, group);
     }
@@ -255,7 +316,7 @@ fn main() -> image::ImageResult<()> {
         skin::sprite(mood);
     }
     if path.ends_with(".gif") {
-        return animate(&path, &[]);
+        return animate(&path, &[], false);
     }
     let mut sheet = RgbaImage::new(1240, 760);
     for (row, theme, action, background) in [

@@ -83,7 +83,7 @@ Some files are compiled into several crates through `#[path]`. If you change one
 - `crates/native-tip/src/{gdi,skin,looks,theme,mascot_protocol}.rs` → `desktop-mascot`
 - `crates/pack-looks.rs` packs the transparent mascot sheets for both crates. Keep the persisted IDs in `looks.rs` stable.
 - `crates/native-tip/src/candidate_ui.rs` (which pulls in `gdi.rs`, `skin.rs`, and `theme.rs`) and `mascot_protocol.rs` → the `native-tip` `skin-preview` example
-- `crates/native-tip/src/{gdi,skin,mascot_protocol}.rs` and `crates/desktop-mascot/src/{pet,routine,props}.rs` → the `native-tip` `theme-preview` example. See `assets/README.md` for the PNG and GIF commands.
+- `crates/native-tip/src/{gdi,skin,mascot_protocol}.rs` and `crates/desktop-mascot/src/{pet,routine,props,gestures}.rs` → the `native-tip` `theme-preview` example. See `assets/README.md` for the PNG and GIF commands.
 
 ### native-tip layout
 

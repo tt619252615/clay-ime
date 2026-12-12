@@ -34,7 +34,11 @@
 
 [二次元女生动图](previews/looks-portraits.gif) · [六套换装动图](previews/looks-wardrobe.gif)
 
-每组动图里的角色同时开始演出，随后同时触发摸头回应。`desktop-mascot/src/routine.rs` 定义各自的动作时长、出场顺序、连拍和摸头反应。`props.rs` 绘制与动作配合的纸飞机、星轨、花瓣和其他道具。
+以上动图里的角色同时开始演出，随后同时触发摸头回应。`desktop-mascot/src/routine.rs` 定义各自的动作时长、出场顺序、连拍和摸头反应。`props.rs` 绘制与动作配合的纸飞机、星轨、花瓣和其他道具。
+
+![六位女生落地、害羞和开心的动作](previews/looks-reactions.gif)
+
+[查看全部 60 张新姿势及菜单名称](previews/looks-expressions.png)。`mascot/gestures-<组名>-v1.png` 每行一款形象，三列依次为惊讶、害羞和开心。`crates/pack-looks.rs` 按行拆成三帧一组的透明图。桌面端的 `gestures.rs` 定义动作名、时长和位移，切换角色时在后台按需加载。输入法 DLL 不嵌入这组额外的素材。
 
 [二次元角色的三连动作](previews/looks-cast.png) · [玩偶的三连动作](previews/looks-ai.png) · [其他六套换装](previews/looks-costumes.png)
 
@@ -45,10 +49,10 @@
 在 Windows 仓库根目录可重建预览。对照图使用待机帧和候选条示例，三连动作图与 GIF 使用桌面陶陶的绘制代码。
 
 ```powershell
-foreach ($group in 'pairs', 'cast', 'ai', 'costumes') {
+foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.png" $group
 }
-foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe') {
+foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.gif" $group
 }
 ```

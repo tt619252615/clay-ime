@@ -199,6 +199,7 @@ fn main() {
         }
         let look = theme::current_look();
         skin::warm_sprites_in_background(look);
+        pet::gestures::warm(look);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -581,6 +582,7 @@ unsafe fn paint(app: &mut App, force: bool) {
         let look = theme::current_look();
         if look != app.pet.look() {
             skin::warm_sprites_in_background(look);
+            pet::gestures::warm(look);
             app.pet.set_look(look);
             place(app);
         }

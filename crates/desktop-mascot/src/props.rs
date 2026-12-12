@@ -1,6 +1,6 @@
 //! Small animated props beside the mascot. Coordinates are in DIPs from
 //! the upper-left of her resting sprite. The plate and badge stay clear.
-use super::{Canvas, Look, Pet};
+use super::{Canvas, Gesture, Look, Pet};
 use std::f32::consts::{PI, TAU};
 type Color = [u8; 3];
 const GOLD: Color = [244, 165, 37];
@@ -71,6 +71,295 @@ impl Stage<'_> {
 }
 
 impl Pet {
+    pub(super) fn paint_gesture(
+        &self,
+        canvas: &mut Canvas,
+        left: f32,
+        top: f32,
+        g: Gesture,
+        u: f32,
+    ) {
+        let mut s = Stage {
+            canvas,
+            origin: (left, top),
+            scale: self.scale,
+            alpha: (u * 8.).min(1.) * ((1. - u) * 6.).min(1.),
+        };
+        let accent = match self.look {
+            Look::Mint | Look::Gpt | Look::Minto | Look::Panda => MINT,
+            Look::DeepSeek | Look::Tide => BLUE,
+            Look::Star | Look::Qwen | Look::Kite | Look::Lyra => VIOLET,
+            Look::Peach | Look::Cake | Look::Gemini => PINK,
+            _ => CORAL,
+        };
+        match g {
+            Gesture::Surprise => {
+                // Quick fan of rays. Retract toward the outer ends.
+                let start = 7. + 8. * u;
+                let end = start + 11. * (PI * u.sqrt()).sin();
+                for i in 0..3 {
+                    let angle = 0.08 + 0.51 * i as f32;
+                    let p = |r| (2. - r * angle.cos(), 12. - r * angle.sin());
+                    s.stroke(p(start), p(end), 3.2, if i == 1 { accent } else { GOLD });
+                }
+            }
+            Gesture::Bashful => {
+                // Two small hearts drift up in succession.
+                for (lag, x, r) in [(0., -11., 5.), (0.28, -23., 3.6)] {
+                    let t = ((u - lag) / 0.72).clamp(0., 1.);
+                    let (x, y) = s.at(x + 3. * (TAU * t).sin(), 26. - 34. * t);
+                    self.heart(s.canvas, x, y, self.p(r), s.alpha * (PI * t).sin().max(0.));
+                }
+            }
+            Gesture::Cheer => self.paint_cheer(&mut s, u),
+        }
+    }
+
+    // The fourth pat pairs each girl's hand pose with a small moving prop.
+    fn paint_cheer(&self, s: &mut Stage, u: f32) {
+        let a = TAU * u;
+        let rise = (PI * u).sin();
+        let part = |offset: f32, span: f32| ((u - offset) / span).clamp(0., 1.);
+        let ink = self.palette().ink;
+        match self.look {
+            Look::Classic => {
+                // A pair of bursts following the two hops.
+                for i in 0..9 {
+                    let t = ((u - (i % 2) as f32 * 0.22) / 0.78).clamp(0., 1.);
+                    let x = 1. - t * (15. + 6. * (i % 5) as f32);
+                    let y = 15. + 20. * t - (22. + 5. * (i % 3) as f32) * (PI * t).sin();
+                    let r = (PI * t).sin().max(0.);
+                    if i % 3 == 0 {
+                        s.shine(x, y, 4. * r, GOLD);
+                    } else if r > 0.1 {
+                        let (a, b) = (TAU * t + i as f32).sin_cos();
+                        s.stroke(
+                            (x, y),
+                            (x + 4. * r * a, y + 4. * r * b),
+                            2.3 * r,
+                            if i % 2 == 0 { CORAL } else { PINK },
+                        );
+                    }
+                }
+            }
+            Look::Cat => {
+                // Tiny paw prints climb away from the high five.
+                for i in 0..4 {
+                    let k = i as f32;
+                    let r = part(k * 0.16, 0.12);
+                    let x = -9. - k * 12.;
+                    let y = 30. - k * 9. - (i % 2) as f32 * 6.;
+                    s.dot(x, y, r * 3.7, CORAL);
+                    for j in [-1., 0., 1.] {
+                        s.dot(x + j * 3.7, y - 6.7 + 1.7 * j.abs(), r * 1.6, PINK);
+                    }
+                }
+            }
+            Look::Star => {
+                let y = 26. - 24. * rise;
+                for i in 0..10 {
+                    let b = 0.85 + i as f32 * 0.49;
+                    s.dot(
+                        -24. + b.cos() * 8.,
+                        y + b.sin() * 8.,
+                        1.45 + 2.6 * (b * 0.5).sin(),
+                        GOLD,
+                    );
+                }
+                s.shine(-20. + a.cos() * 7., y + 6. * a.sin(), 4., VIOLET);
+            }
+            Look::Peach => {
+                for i in 0..6 {
+                    let t = (u + i as f32 / 6.).fract();
+                    s.sprout(
+                        -5. - 55. * t,
+                        16. + 13. * (TAU * t + a).sin(),
+                        a + 4. * t,
+                        PINK,
+                    );
+                }
+            }
+            Look::Dj => {
+                for i in 0..3 {
+                    let t = (u + i as f32 / 3.).fract();
+                    let (x, y) = s.at(-8. - 42. * t, 32. - 29. * t + 5. * (TAU * t).sin());
+                    self.note(
+                        s.canvas,
+                        x,
+                        y,
+                        self.p(14.),
+                        [MINT, PINK, GOLD][i],
+                        s.alpha * (PI * t).sin(),
+                    );
+                }
+            }
+            Look::Cake => {
+                // Rotate sugar pearls around a candy heart.
+                let (x, y) = s.at(-26., 12.);
+                self.heart(s.canvas, x, y, self.p(8. + rise * 2.), s.alpha);
+                for i in 0..8 {
+                    let b = a + i as f32 * TAU / 8.;
+                    s.dot(
+                        -26. + 16. * b.cos(),
+                        12. + 16. * b.sin(),
+                        2.,
+                        [PINK, GOLD][i % 2],
+                    );
+                }
+            }
+            Look::Panda => {
+                // A tiny panda bobs along and drops a few crumbs.
+                let y = 23. - 12. * rise;
+                for d in [-1., 1.] {
+                    s.dot(-25. + 8. * d, y - 7., 4., ink);
+                }
+                s.dot(-25., y, 11., MINT);
+                s.dot(-25., y - 1., 9., CREAM);
+                for d in [-1., 1.] {
+                    s.dot(-25. + 4. * d, y - 2., 2.4, [63, 55, 48]);
+                }
+                s.dot(-25., y + 1.5, 1.35, [63, 55, 48]);
+                for i in 0..3 {
+                    s.dot(-17. + 8. * u + i as f32 * 3., y + 14. * u, 2.4 * rise, GOLD);
+                }
+            }
+            Look::Gpt => {
+                let y = 29. - 27. * part(0., 0.5);
+                s.stroke((-26., 31.), (-26., y), 2.8, MINT);
+                for d in [-1., 1.] {
+                    let b = (0.72 + 0.3 * (2. * a).sin()) * d;
+                    s.sprout(-26. + d * 6., y - 3., -b, MINT);
+                }
+                s.shine(-12., y - 7., 4. * rise, GOLD);
+                s.shine(-41., y - 1., 3. * rise, MINT);
+            }
+            Look::Grok => {
+                // Shooting star across the sky above the salute.
+                for i in (0..7).rev() {
+                    let t = (u - i as f32 * 0.033).max(0.);
+                    let x = -5. - 64. * t;
+                    let y = 24. - 28. * t - 8. * (PI * t).sin();
+                    if i == 0 {
+                        s.shine(x, y, 8., GOLD);
+                    } else {
+                        s.dot(x, y, 3. - i as f32 * 0.35, [CORAL, GOLD][i % 2]);
+                    }
+                }
+            }
+            Look::Gemini => {
+                for (d, color) in [(-1., BLUE), (1., PINK)] {
+                    let x = -28. + d * 18. * (1.5 * a).cos();
+                    let y = 14. + d * 12. * (1.5 * a).sin();
+                    s.shine(x, y, 5. + 2. * rise, color);
+                    s.shine(x + 5., y - 9., 2.5, GOLD);
+                }
+            }
+            Look::DeepSeek => {
+                for i in 0..4 {
+                    let t = (u + i as f32 * 0.25).fract();
+                    let x = -10. - 34. * t + 5. * (2. * TAU * t).sin();
+                    let y = 30. - 41. * t;
+                    let r = 3. + 4. * (PI * t).sin();
+                    s.ring(x, y, r, BLUE);
+                    s.dot(x - 0.32 * r, y - 0.38 * r, 1.3, CREAM);
+                }
+            }
+            Look::Qwen => {
+                // Stagger the three claw marks.
+                for i in 0..3 {
+                    let t = part(0.06 * i as f32, 0.65);
+                    let x = -9. - 8. * i as f32;
+                    s.stroke((x, 0.), (x - 17. * t, 24. * t), 2.6, VIOLET);
+                    s.shine(x - 17. * t, 24. * t, 3., PINK);
+                }
+            }
+            Look::Claude => {
+                for (i, color) in [MINT, CORAL, BLUE, GOLD, PINK].into_iter().enumerate() {
+                    let t = part(0.075 * i as f32, 0.55);
+                    let x = -8. - t * (12. + 9. * i as f32);
+                    let y = 20. + 10. * (i as f32 * 1.5).cos() * t - 23. * (PI * t).sin();
+                    s.dot(x, y, 2. + 3. * t, color);
+                    s.dot(x - 6. * t, y - 5. * t, 1.65, color);
+                }
+            }
+            Look::Mint => {
+                // An idea lights up, one ray at a time.
+                s.dot(-28., 10., 9., GOLD);
+                s.stroke((-32., 21.), (-24., 21.), 3., ink);
+                s.stroke((-30., 25.), (-26., 25.), 2., ink);
+                for i in 0..7 {
+                    let b = -0.35 + i as f32 * 0.64;
+                    let p = |r| (-28. + r * b.cos(), 10. - r * b.sin());
+                    s.stroke(p(13.), p(14. + 6. * part(i as f32 * 0.06, 0.16)), 2., GOLD);
+                }
+            }
+            Look::Nova => {
+                for (i, color) in [CORAL, GOLD, MINT].into_iter().enumerate() {
+                    let x = -46. + 17. * i as f32;
+                    s.ring(x, 11., 7., ink);
+                    s.dot(x, 11., 5. * part(0.19 * i as f32, 0.14), color);
+                }
+                s.shine(-12., -2., 5. * part(0.53, 0.15), MINT);
+            }
+            Look::Lyra => {
+                let size = 18. - 7. * rise;
+                for dx in [-1., 1.] {
+                    for dy in [-1., 1.] {
+                        let (x, y) = (-25. + size * dx, 12. + size * dy);
+                        s.stroke((x, y), (x - 7. * dx, y), 2., VIOLET);
+                        s.stroke((x, y), (x, y - 7. * dy), 2., VIOLET);
+                    }
+                }
+                s.shine(-25., 12., 9. * rise.powi(6), PINK);
+            }
+            Look::Tide => {
+                for i in 0..7 {
+                    let k = i as f32 - 3.;
+                    let t = (u * 1.5 + 0.15 * k.abs()).fract();
+                    let x = -29. + k * 8. * t;
+                    let y = 32. - (38. - 5. * k.abs()) * (PI * t).sin();
+                    s.stroke(
+                        (x, y),
+                        (x + k * 0.6, y - 4. * (TAU * t).cos()),
+                        3.3,
+                        if i % 2 == 0 { BLUE } else { MINT },
+                    );
+                }
+            }
+            Look::Kite => {
+                for i in 0..5 {
+                    let t = i as f32 * 0.2;
+                    let (x, y) = s.at(-12. - 45. * t, 20. - 22. * (t * PI).sin());
+                    self.heart(
+                        s.canvas,
+                        x,
+                        y,
+                        self.p(4. + 2. * (a - TAU * t).sin()),
+                        s.alpha,
+                    );
+                }
+            }
+            Look::Maple => {
+                // Trace a cinnamon swirl.
+                for i in 0..=(part(0., 0.74) * 64.) as usize {
+                    let t = i as f32 / 64.;
+                    let b = t * TAU * 2.4 + 0.5 * a;
+                    s.dot(-26. + 16. * t * b.cos(), 12. + 16. * t * b.sin(), 1.8, GOLD);
+                }
+                s.shine(-8., -4., 5. * rise, CORAL);
+            }
+            Look::Minto => {
+                for (i, color) in [MINT, BLUE, GOLD, CORAL].into_iter().enumerate() {
+                    let r = 6. + 15. * (1. - part(0.1 * i as f32, 0.44));
+                    let x = -27. + if i % 2 == 0 { -r } else { r };
+                    let y = 13. + if i < 2 { -r } else { r };
+                    s.stroke((x - 2., y), (x + 2., y), 9., color);
+                    s.dot(x, y - 5., 2., color);
+                }
+                s.shine(-27., 13., 6. * part(0.68, 0.12), GOLD);
+            }
+        }
+    }
     pub(super) fn paint_story(
         &self,
         canvas: &mut Canvas,
