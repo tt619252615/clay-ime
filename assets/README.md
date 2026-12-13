@@ -50,7 +50,7 @@
 
 `mascot/desk-<组名>-v1.png` 每行一位角色，依次为敲键、休息和鼓励。`crates/pack-looks.rs` 单独打包敲键图，再把休息和鼓励接到原有三个表情后面，生成每位角色的五帧表情图。桌面端 `gestures.rs` 定义动作名、时长和位移，输入法 DLL 不嵌入这五帧表情。
 
-[角色配色对照](previews/looks-linked.png)使用候选条和桌面陶陶的实际绘制代码。`crates/native-tip/src/character_colors.rs` 在编译时为每款形象生成浅色和深色两套配色，不依赖图集解码。 `character_art.rs` 用角色配饰的颜色给卡片加上渐变，在角色下方原有的留白里绘制专属图案。图案随卡片底图缓存，隐藏人物时不绘制。可查看[玩偶主题](previews/looks-theme-dolls.png)和[二次元角色主题](previews/looks-theme-portraits.png)的明暗对照。
+[角色配色对照](previews/looks-linked.png)使用候选条和桌面陶陶的实际绘制代码。`crates/native-tip/src/character_colors.rs` 在编译时为每款形象生成浅色和深色两套配色，不依赖图集解码。`character_art.rs` 用角色配饰的颜色给卡片加上渐变，在角色下方原有的留白里绘制专属图案。图案随卡片底图缓存，隐藏人物时不绘制。可查看[玩偶主题](previews/looks-theme-dolls.png)和[二次元角色主题](previews/looks-theme-portraits.png)的明暗对照。
 
 [二次元角色的三连动作](previews/looks-cast.png) · [玩偶的三连动作](previews/looks-ai.png) · [其他六套换装](previews/looks-costumes.png)
 
