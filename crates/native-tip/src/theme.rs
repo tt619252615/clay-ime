@@ -100,6 +100,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portrait_ids_are_stable_and_contiguous_for_the_menu_and_caches() {
+        let keys = [
+            "classic", "cat", "star", "peach", "dj", "cake", "panda", "gpt", "grok", "gemini",
+            "deepseek", "qwen", "claude", "mint", "nova", "lyra", "tide", "kite", "maple", "minto",
+            "matsuri", "helios", "flurry", "rosin", "lumen", "noir",
+        ];
+        assert_eq!(LOOKS.map(|(_, key, _)| key), keys);
+        for (index, (look, _, _)) in LOOKS.iter().enumerate() {
+            assert_eq!(*look as usize, index + 1);
+            assert_eq!(look.portrait(), matches!(index + 1, 14..=19 | 21..=26));
+        }
+    }
+    #[test]
     fn menu_look_can_be_reset_independently_from_theme() {
         for (look, key, _) in LOOKS {
             assert_eq!(resolve_look(Some(look as u32), Some("panda")), look);

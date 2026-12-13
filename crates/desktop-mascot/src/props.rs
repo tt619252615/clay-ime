@@ -86,10 +86,11 @@ impl Pet {
             alpha: (u * 8.).min(1.) * ((1. - u) * 6.).min(1.),
         };
         let accent = match self.look {
-            Look::Mint | Look::Gpt | Look::Minto | Look::Panda => MINT,
-            Look::DeepSeek | Look::Tide => BLUE,
-            Look::Star | Look::Qwen | Look::Kite | Look::Lyra => VIOLET,
-            Look::Peach | Look::Cake | Look::Gemini => PINK,
+            Look::Mint | Look::Gpt | Look::Minto | Look::Panda | Look::Lumen => MINT,
+            Look::DeepSeek | Look::Tide | Look::Flurry => BLUE,
+            Look::Star | Look::Qwen | Look::Kite | Look::Lyra | Look::Noir => VIOLET,
+            Look::Peach | Look::Cake | Look::Gemini | Look::Rosin => PINK,
+            Look::Helios => GOLD,
             _ => CORAL,
         };
         match g {
@@ -347,6 +348,82 @@ impl Pet {
                     s.dot(-26. + 16. * t * b.cos(), 12. + 16. * t * b.sin(), 1.8, GOLD);
                 }
                 s.shine(-8., -4., 5. * rise, CORAL);
+            }
+            Look::Matsuri => {
+                // Gold chimes swing together, the small one trailing the big one.
+                for (x, phase) in [(-40., 0.), (-20., 0.7)] {
+                    let dx = 6. * (a * 3. + phase).sin() * rise;
+                    s.stroke((x, 0.), (x + dx, 15.), 2., CORAL);
+                    s.dot(x + dx, 21., 7., GOLD);
+                    s.stroke((x + dx - 3., 22.), (x + dx + 3., 22.), 1.5, ink);
+                    s.shine(x + dx - 2., 18., 2.5, CREAM);
+                }
+            }
+            Look::Helios => {
+                // A sunflower turns with the double snapshot.
+                for i in 0..10 {
+                    let b = a * 0.35 + TAU * i as f32 / 10.;
+                    let r = 8. + 5. * rise;
+                    s.sprout(-29. + r * b.cos(), 13. + r * b.sin(), b, GOLD);
+                }
+                s.dot(-29., 13., 7., [139, 76, 40]);
+                s.shine(-12., -2., 4. * rise, MINT);
+            }
+            Look::Flurry => {
+                for i in 0..4 {
+                    let t = (u + i as f32 / 4.).fract();
+                    let x = -10. - 13. * i as f32 + 4. * (t * TAU).sin();
+                    let y = -9. + 48. * t;
+                    for j in 0..3 {
+                        let b = a * 0.33 + PI * j as f32 / 3.;
+                        let (dx, dy) = (5. * b.cos(), 5. * b.sin());
+                        s.stroke((x - dx, y - dy), (x + dx, y + dy), 1.5, BLUE);
+                    }
+                    s.dot(x, y, 1.5, CREAM);
+                }
+            }
+            Look::Rosin => {
+                // Rose petals tumble as she takes a bow.
+                for i in 0..7 {
+                    let t = (u + i as f32 / 7.).fract();
+                    let x = -11. - 8. * i as f32 + 5. * (TAU * t).sin();
+                    s.sprout(
+                        x,
+                        -8. + 46. * t,
+                        2. * a + i as f32,
+                        if i % 2 == 0 { CORAL } else { PINK },
+                    );
+                }
+            }
+            Look::Lumen => {
+                let y = 31. - 28. * part(0., 0.7);
+                s.stroke((-29., 34.), (-29., y), 2.6, MINT);
+                for i in 0..4 {
+                    let d = if i % 2 == 0 { -1. } else { 1. };
+                    let h = part(i as f32 * 0.16, 0.24);
+                    s.sprout(
+                        -29. + 6. * d * h,
+                        29. - 6. * i as f32 - 3. * h,
+                        -d * 0.6,
+                        MINT,
+                    );
+                }
+                s.shine(-29., y - 5., 4., GOLD);
+            }
+            Look::Noir => {
+                // Three white doves lift off at different heights.
+                for i in 0..3 {
+                    let t = part(i as f32 * 0.14, 0.72);
+                    let (x, y) = (
+                        -8. - 55. * t,
+                        30. - 31. * t - 10. * (PI * t).sin() + i as f32 * 4.,
+                    );
+                    for d in [-1., 1.] {
+                        let wing = (x + 7. * d, y - 4. - 4. * (a * 4. + i as f32).sin());
+                        s.stroke((x, y), wing, 4., VIOLET);
+                        s.stroke((x, y), wing, 2., CREAM);
+                    }
+                }
             }
             Look::Minto => {
                 for (i, color) in [MINT, BLUE, GOLD, CORAL].into_iter().enumerate() {
@@ -695,6 +772,117 @@ impl Pet {
                         2.,
                         ink,
                     );
+                }
+            }
+            Look::Matsuri => {
+                let lift = part(0.18, 0.37);
+                let x = -36. + 4. * a.sin();
+                let y = 37. - 30. * lift;
+                s.shine(x, y, 4., GOLD);
+                if u >= 0.55 {
+                    let t = part(0.55, 0.45);
+                    for i in 0..12 {
+                        let b = TAU * i as f32 / 12.;
+                        let r = 22. * t.sqrt();
+                        let p = |r| (-36. + r * b.cos(), 7. + r * b.sin() + 14. * t * t);
+                        s.stroke(p(0.65 * r), p(r), 2., if i % 2 == 0 { GOLD } else { CORAL });
+                    }
+                }
+            }
+            Look::Helios => {
+                // Focus the lens, flash once, then expose a small print.
+                let y = 13. + 6. * part(0.58, 0.34);
+                let w = 18. - 5. * part(0., 0.37);
+                for d in [-1., 1.] {
+                    for e in [-1., 1.] {
+                        let (x, y) = (-33. + w * d, y + w * e);
+                        s.stroke((x, y), (x - d * 7., y), 2., MINT);
+                        s.stroke((x, y), (x, y - e * 7.), 2., MINT);
+                    }
+                }
+                let flash = 1. - ((u - 0.49) / 0.1).abs().min(1.);
+                s.shine(-33., y, 12. * flash, GOLD);
+                if u > 0.58 {
+                    s.stroke((-33., y - 4.), (-33., y + 4.), 16., CREAM);
+                    s.dot(-33., y - 2., 6. * part(0.58, 0.23), GOLD);
+                    s.dot(-33., y - 2., 3. * part(0.58, 0.23), [139, 76, 40]);
+                }
+            }
+            Look::Flurry => {
+                // A little winged letter glides in, then releases a heart.
+                let x = -72. + 47. * part(0., 0.54);
+                let y = 19. + 4. * (2. * a).sin();
+                for d in [-1., 1.] {
+                    s.stroke(
+                        (x + d * 10., y),
+                        (x + d * 18., y - 6. - 4. * (4. * a).sin()),
+                        3.5,
+                        BLUE,
+                    );
+                }
+                s.stroke((x - 6., y), (x + 6., y), 14., BLUE);
+                for d in [-1., 1.] {
+                    s.stroke((x + d * 10., y - 5.), (x, y + 1.), 1.6, CREAM);
+                }
+                let t = part(0.4, 0.58);
+                let (hx, hy) = s.at(x, y - 27. * t);
+                self.heart(s.canvas, hx, hy, self.p(3. + 4. * t), s.alpha);
+            }
+            Look::Rosin => {
+                // Let the notes travel along the staff while the bow moves.
+                for line in 0..5 {
+                    let y = 9. + line as f32 * 4.;
+                    s.stroke((-64., y), (-10., y), 0.8, VIOLET);
+                }
+                for i in 0..3 {
+                    let t = (u * 1.65 + i as f32 / 3.).fract();
+                    let (x, y) = s.at(-59. + 44. * t, 17. + 7. * (t * TAU).sin());
+                    self.note(
+                        s.canvas,
+                        x,
+                        y,
+                        self.p(13.),
+                        if i == 1 { GOLD } else { CORAL },
+                        s.alpha * (PI * t).sin(),
+                    );
+                }
+            }
+            Look::Lumen => {
+                let spread = 1. - 0.82 * part(0.25, 0.22) + 0.95 * part(0.58, 0.41);
+                for i in 0..6 {
+                    let b = a * 0.8 + i as f32 * TAU / 6.;
+                    let x = -34. + 24. * b.cos() * spread;
+                    let y = 15. + 16. * b.sin() * spread - 7. * part(0.64, 0.36);
+                    s.shine(
+                        x,
+                        y,
+                        3. + 1.6 * (a * 2. + b).sin(),
+                        if i % 2 == 0 { GOLD } else { MINT },
+                    );
+                }
+            }
+            Look::Noir => {
+                // A card flips edge-on and transforms into a little cat face.
+                let x = -34. + 8. * a.sin();
+                let y = 18. - 11. * (u * PI).sin();
+                if u < 0.6 {
+                    let w = 12. * (a * 2.).cos().abs();
+                    for d in [-1., 1.] {
+                        s.stroke((x + d * w, y - 13.), (x + d * w, y + 13.), 2., VIOLET);
+                        s.stroke((x - w, y + d * 13.), (x + w, y + d * 13.), 2., VIOLET);
+                    }
+                    let (x, y) = s.at(x, y);
+                    self.heart(s.canvas, x, y, self.p(0.52 * w), s.alpha);
+                } else {
+                    let color = [69, 48, 99];
+                    s.dot(x, y, 12., VIOLET);
+                    s.dot(x, y, 10., color);
+                    for d in [-1., 1.] {
+                        s.stroke((x + 7. * d, y - 6.), (x + 9. * d, y - 12.), 4., color);
+                        s.dot(x + 4. * d, y, 1.9, GOLD);
+                    }
+                    s.dot(x, y + 4., 1.4, PINK);
+                    s.shine(x + 15., y - 9., 4., GOLD);
                 }
             }
             Look::Minto => {

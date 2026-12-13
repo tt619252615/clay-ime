@@ -32,27 +32,31 @@
 
 ![星燃绕行土星、澜汐的小鲸鱼跃出海面、小棉芯拼好伙伴，随后各自回应摸头](previews/looks-show.gif)
 
-[二次元女生动图](previews/looks-portraits.gif) · [六套换装动图](previews/looks-wardrobe.gif)
+[薄荷、星燃等六位女生](previews/looks-portraits.gif) · [六套换装动图](previews/looks-wardrobe.gif)
+
+![花火、晴葵、雪铃、绯奏、森萤和墨糖的招牌动作与摸头回应](previews/looks-stories.gif)
 
 以上动图里的角色同时开始演出，随后同时触发摸头回应。`desktop-mascot/src/routine.rs` 定义各自的动作时长、出场顺序、连拍和摸头反应。`props.rs` 绘制与动作配合的纸飞机、星轨、花瓣和其他道具。
 
 ![六位女生落地、害羞和开心的动作](previews/looks-reactions.gif)
 
-[查看全部 60 张新姿势及菜单名称](previews/looks-expressions.png)。`mascot/gestures-<组名>-v1.png` 每行一款形象，三列依次为惊讶、害羞和开心。`crates/pack-looks.rs` 按行拆成三帧一组的透明图。桌面端的 `gestures.rs` 定义动作名、时长和位移，切换角色时在后台按需加载。输入法 DLL 不嵌入这组额外的素材。
+[原有 20 款形象的 60 个互动表情](previews/looks-expressions.png)存放在 `mascot/gestures-<组名>-v1.png`，每行一款形象，三列依次为惊讶、害羞和开心。[花火等六位新角色的 18 个表情](previews/looks-story-cast.png)放在各自图集的第四行，顺序相同。
+
+`crates/pack-looks.rs` 把表情按角色拆成三帧一组的透明图。桌面端的 `gestures.rs` 定义动作名、时长和位移，切换角色时在后台按需加载。输入法 DLL 不嵌入这组额外的素材。
 
 [二次元角色的三连动作](previews/looks-cast.png) · [玩偶的三连动作](previews/looks-ai.png) · [其他六套换装](previews/looks-costumes.png)
 
 这组透明插画用 image_gen 为本项目生成。二次元角色和 Q 版玩偶都采用女性形象。Q 版以原版陶陶和 Claude 秋日小画师为参考，保留细棕色线条、明亮眼神、针织袖口和双手趴在状态条上的姿势。六位女生通过垂耳、银色高马尾、双色发髻、海浪双马尾、狐耳和橘色短发区分轮廓。设计时也参考了 [Live2D 示例](https://www.live2d.com/en/learn/sample/)中的表情呈现和 [BongoCat 社区图库](https://github.com/ayangweb/Awesome-BongoCat)里的桌面互动构图。仓库没有打包这些网站的模型或图片。
 
-`mascot/taotao-<名称>-v1.png` 每张含 3 行 3 列。第一行是平视、闭眼、读书，第二行是挥手、比心、打盹，第三行是三个专属动作。`crates/pack-looks.rs` 构建时逐格打包成 240 × 240 像素的帧。`crates/native-tip/src/looks.rs` 维护持久化编号、菜单名称和姿势映射。桌面和候选条共用同一份定义，各进程只在选中对应形象时解码，后续复用缓存。
+除原版散图外，`mascot/taotao-<名称>-v1.png` 每张有 3 列。`matsuri`、`helios`、`flurry`、`rosin`、`lumen`、`noir` 各有 4 行，其余图集有 3 行。第一行是平视、闭眼、读书，第二行是挥手、比心、打盹，第三行是三个专属动作。`crates/pack-looks.rs` 构建时逐格打包成 240 × 240 像素的帧。`crates/native-tip/src/looks.rs` 维护持久化编号、菜单名称和姿势映射。桌面和候选条共用同一份定义，各进程只在选中对应形象时解码，后续复用缓存。
 
 在 Windows 仓库根目录可重建预览。对照图使用待机帧和候选条示例，三连动作图与 GIF 使用桌面陶陶的绘制代码。
 
 ```powershell
-foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions') {
+foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions', 'story-cast') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.png" $group
 }
-foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions') {
+foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions', 'stories') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.gif" $group
 }
 ```

@@ -679,7 +679,10 @@ unsafe fn menu(app: &mut App) {
                 if look.portrait() != portrait {
                     continue;
                 }
-                if matches!(look, skin::Look::Gpt | skin::Look::Minto) {
+                if matches!(
+                    look,
+                    skin::Look::Gpt | skin::Look::Minto | skin::Look::Matsuri
+                ) {
                     AppendMenuW(group, MF_SEPARATOR, 0, std::ptr::null());
                 }
                 AppendMenuW(

@@ -29,10 +29,16 @@ pub enum Look {
     Kite = 18,
     Maple = 19,
     Minto = 20,
+    Matsuri = 21,
+    Helios = 22,
+    Flurry = 23,
+    Rosin = 24,
+    Lumen = 25,
+    Noir = 26,
 }
 
 // Persistent ids start at one. Zero means follow settings.json.
-pub const LOOKS: [(Look, &str, &str); 20] = [
+pub const LOOKS: [(Look, &str, &str); 26] = [
     (Look::Classic, "classic", "原版 · 针织衫"),
     (Look::Cat, "cat", "橘猫 · 铃铛爪爪"),
     (Look::Star, "star", "星月 · 小魔法师"),
@@ -53,6 +59,12 @@ pub const LOOKS: [(Look, &str, &str); 20] = [
     (Look::Kite, "kite", "千问 · 纸鸢"),
     (Look::Maple, "maple", "Claude · 秋枫"),
     (Look::Minto, "minto", "GPT · 小棉芯（玩偶）"),
+    (Look::Matsuri, "matsuri", "花火 · 祭典巫女"),
+    (Look::Helios, "helios", "晴葵 · 向日葵摄影师"),
+    (Look::Flurry, "flurry", "雪铃 · 雪兔邮差"),
+    (Look::Rosin, "rosin", "绯奏 · 玫瑰小提琴手"),
+    (Look::Lumen, "lumen", "森萤 · 森林灯语师"),
+    (Look::Noir, "noir", "墨糖 · 黑猫魔术师"),
 ];
 
 type Sheet = [RgbaImage; 9];
@@ -64,7 +76,18 @@ impl Look {
     pub fn portrait(self) -> bool {
         matches!(
             self,
-            Self::Mint | Self::Nova | Self::Lyra | Self::Tide | Self::Kite | Self::Maple
+            Self::Mint
+                | Self::Nova
+                | Self::Lyra
+                | Self::Tide
+                | Self::Kite
+                | Self::Maple
+                | Self::Matsuri
+                | Self::Helios
+                | Self::Flurry
+                | Self::Rosin
+                | Self::Lumen
+                | Self::Noir
         )
     }
 
@@ -98,6 +121,12 @@ impl Look {
             Self::Kite => include_bytes!(concat!(env!("OUT_DIR"), "/kite.png")),
             Self::Maple => include_bytes!(concat!(env!("OUT_DIR"), "/maple.png")),
             Self::Minto => include_bytes!(concat!(env!("OUT_DIR"), "/minto.png")),
+            Self::Matsuri => include_bytes!(concat!(env!("OUT_DIR"), "/matsuri.png")),
+            Self::Helios => include_bytes!(concat!(env!("OUT_DIR"), "/helios.png")),
+            Self::Flurry => include_bytes!(concat!(env!("OUT_DIR"), "/flurry.png")),
+            Self::Rosin => include_bytes!(concat!(env!("OUT_DIR"), "/rosin.png")),
+            Self::Lumen => include_bytes!(concat!(env!("OUT_DIR"), "/lumen.png")),
+            Self::Noir => include_bytes!(concat!(env!("OUT_DIR"), "/noir.png")),
         }
     }
 

@@ -267,6 +267,12 @@ impl Pet {
             Look::Gpt => ["画机器人", "放飞纸飞机", "抱机器人"],
             Look::Mint => ["画机器人", "展示小助手", "贴贴机器人"],
             Look::Minto => ["玩拼图", "举起小机器人", "贴贴机器人"],
+            Look::Matsuri => ["捧起纸灯", "点亮灯笼", "掌心烟花"],
+            Look::Helios => ["拿出相机", "按下快门", "看向日葵照片"],
+            Look::Flurry => ["收到来信", "抽出心形卡", "抱抱雪兔"],
+            Look::Rosin => ["拿起小提琴", "闭眼拉琴", "接过玫瑰"],
+            Look::Lumen => ["指尖停萤", "捧起光瓶", "放飞萤火虫"],
+            Look::Noir => ["展开纸牌", "挥动魔杖", "变出黑猫"],
             Look::Grok | Look::Nova => ["挥发车旗", "发射火箭", "捧起星球"],
             Look::Gemini | Look::Lyra => ["看水晶球", "召唤双星", "抱星星玩偶"],
             Look::DeepSeek => ["听贝壳", "吹海洋泡泡", "抱小蓝鲸"],
@@ -1686,7 +1692,10 @@ mod tests {
                 assert_eq!(pet.scaled(Pose::Extra(g), 80), Some(index));
             }
         }
-        assert_eq!(frames.len(), 60);
+        assert_eq!(
+            frames.len(),
+            super::super::skin::LOOKS.len() * Gesture::ALL.len()
+        );
     }
 
     #[test]

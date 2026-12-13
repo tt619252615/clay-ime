@@ -211,13 +211,26 @@ fn pairs(path: &str) -> image::ImageResult<()> {
 }
 
 // Each cell uses the same packed sprites and menu labels as the app.
-fn expressions(path: &str) -> image::ImageResult<()> {
-    let mut sheet = RgbaImage::from_pixel(1680, 1100, PAPER_BG);
-    for (i, (look, _, label)) in LOOKS.into_iter().enumerate() {
-        let (col, row) = (i % 4, i / 4);
+fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> image::ImageResult<()> {
+    let (columns, header) = if portraits { (3, 240) } else { (4, 0) };
+    let height = header + 220;
+    let mut sheet = RgbaImage::from_pixel(
+        420 * columns as u32,
+        height * cast.len().div_ceil(columns) as u32,
+        PAPER_BG,
+    );
+    for (i, &(look, _, label)) in cast.iter().enumerate() {
+        let (col, row) = (i % columns, i / columns);
         let dark = (col + row) % 2 == 1;
         let theme = if dark { Theme::Ink } else { Theme::Paper };
-        let mut card = RgbaImage::from_pixel(420, 220, if dark { INK_BG } else { PAPER_BG });
+        let mut card = RgbaImage::from_pixel(420, height, if dark { INK_BG } else { PAPER_BG });
+        if portraits {
+            assert!(look.load_sheet());
+            let frame = look.ready(Mood::Peek).unwrap();
+            let portrait =
+                image::imageops::resize(frame, 232, 232, image::imageops::FilterType::Lanczos3);
+            overlay(&mut card, &portrait, 94, 8);
+        }
         let mut caption = Canvas::new(420, 220);
         Gdi.draw(
             &mut caption,
@@ -240,7 +253,7 @@ fn expressions(path: &str) -> image::ImageResult<()> {
             let frame = gestures::ready(look, g).unwrap();
             let tile =
                 image::imageops::resize(frame, 128, 128, image::imageops::FilterType::Lanczos3);
-            overlay(&mut card, &tile, i64::from(x) + 6, 44);
+            overlay(&mut card, &tile, i64::from(x) + 6, i64::from(header) + 44);
             Gdi.draw(
                 &mut caption,
                 name,
@@ -253,8 +266,13 @@ fn expressions(path: &str) -> image::ImageResult<()> {
             slot += 1;
         }
         assert_eq!(slot, 3);
-        place(&mut card, caption, 0, 220);
-        overlay(&mut sheet, &card, col as i64 * 420, row as i64 * 220);
+        place(&mut card, caption, 0, i64::from(height));
+        overlay(
+            &mut sheet,
+            &card,
+            col as i64 * 420,
+            row as i64 * i64::from(height),
+        );
     }
     sheet.save(path)
 }
@@ -263,7 +281,12 @@ fn main() -> image::ImageResult<()> {
     let path = std::env::args().nth(1).expect("output PNG or GIF path");
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
-            "expressions" => return expressions(&path),
+            "expressions" => return expressions(&path, &LOOKS[..20], false),
+            "story-cast" => return expressions(&path, &LOOKS[20..], true),
+            "stories" => {
+                let cast: Vec<_> = LOOKS[20..].iter().map(|entry| entry.0).collect();
+                return animate(&path, &cast, false);
+            }
             "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto], false),
             "portraits" => {
                 return animate(
@@ -308,7 +331,7 @@ fn main() -> image::ImageResult<()> {
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions or reactions"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast or stories"),
         };
         return gallery(&path, group);
     }

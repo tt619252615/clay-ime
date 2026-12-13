@@ -2205,9 +2205,8 @@ mod tests {
     struct Mono;
     #[test]
     fn costumes_have_nine_distinct_frames_and_switch_without_stale_pixels() {
-        let mut strip = preview_skin("candidate", 1.0);
-        strip.prefs.animations = false;
-        let mut previous = Vec::new();
+        let mut views = ["candidate", "selection-pending", "selection-ink"]
+            .map(|name| (name, preview_skin(name, 1.0), Vec::new()));
         for (look, key, _) in LOOKS.into_iter().skip(1) {
             assert!(look.load_sheet(), "{key}");
             let mut seen = std::collections::HashSet::new();
@@ -2230,13 +2229,15 @@ mod tests {
                 assert!(solid > tile.as_raw().len() / 16, "{key} {mood:?} ({solid})");
                 assert!(seen.insert(tile.as_raw()), "{key} {mood:?}");
             }
-            strip.set_look(look);
-            assert!(strip.sprites.is_empty());
-            strip.layout(&mut Mono, 1920);
-            let pixels = strip.paint(&mut Mono).pixels;
-            assert!(!strip.sprites.is_empty());
-            assert!(pixels != previous, "{key}");
-            previous = pixels;
+            for (scenario, strip, previous) in &mut views {
+                strip.set_look(look);
+                assert!(strip.sprites.is_empty());
+                strip.layout(&mut Mono, 1920);
+                let pixels = strip.paint(&mut Mono).pixels;
+                assert!(!strip.sprites.is_empty(), "{scenario} {key}");
+                assert!(pixels != *previous, "{scenario} {key}");
+                *previous = pixels;
+            }
         }
     }
     impl TextRaster for Mono {

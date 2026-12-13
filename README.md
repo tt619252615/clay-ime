@@ -25,7 +25,9 @@
   <img src="assets/previews/paper-ink-actions.gif" alt="素纸与墨夜主题下，原版陶陶挥手、比心、跳跃和吹泡泡">
 </p>
 
-动图由桌面陶陶的绘制代码导出，只展示外观和动作，不代表真实应用里的输入已验证。更多形象见[二次元女生](assets/previews/looks-portraits.gif)、[六套换装](assets/previews/looks-wardrobe.gif)和[星燃、澜汐与小棉芯](assets/previews/looks-show.gif)。
+[花火、晴葵、雪铃、绯奏、森萤和墨糖](assets/previews/looks-story-cast.png)也来到了桌面。长按后松开，看她们[点灯赏花火、拍下向日葵、拆开雪兔来信、演奏小提琴、放飞萤火虫和变出黑猫](assets/previews/looks-stories.gif)。
+
+动图由桌面陶陶的绘制代码导出，只展示外观和动作，不代表真实应用里的输入已验证。更多形象见[薄荷、星燃等六位女生](assets/previews/looks-portraits.gif)、[六套换装](assets/previews/looks-wardrobe.gif)和[星燃、澜汐与小棉芯](assets/previews/looks-show.gif)。
 
 ## 功能
 
@@ -35,7 +37,7 @@
 - **只用本机模型**：通过 `127.0.0.1` 上的 Ollama 翻译；普通中文、英文输入从不调用模型。
 - **热更新**：已启用加载器的普通应用会在输入空闲时检查新版本。首次启用后请重开已打开的应用。管理员应用使用加载器所在包的版本。
 - **桌面陶陶** 会显示中/英和输入状态，打字时跟着动。右键可调大小、切换[素纸与墨夜主题](docs/GUIDE.md#选择主题)，也可以让她[比心或吹泡泡](assets/previews/paper-ink-actions.gif)。
-- **[陶陶形象](docs/GUIDE.md#选择陶陶形象)** 可在 6 位二次元女生与 14 款陶陶玩偶之间切换。长按后松开看[星航少女倒数升空、小画师画向日葵](assets/previews/looks-chibi.gif)。拖动松手、反复摸头和连拍四下还能看到[各自的小表情和动作](assets/previews/looks-reactions.gif)。
+- **[陶陶形象](docs/GUIDE.md#选择陶陶形象)** 可在 12 位二次元女生与 14 款陶陶玩偶之间切换。长按后松开看[星航少女倒数升空、小画师画向日葵](assets/previews/looks-chibi.gif)。拖动松手、反复摸头和连拍四下还能看到[各自的小表情和动作](assets/previews/looks-reactions.gif)。
 
 ## 快速开始
 

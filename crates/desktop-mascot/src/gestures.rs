@@ -96,6 +96,12 @@ fn definition(look: Look) -> (&'static [u8], [&'static str; 3]) {
         Look::Kite => (strip!("kite"), ["纸蝶落鼻尖", "掩袖浅笑", "指尖比心"]),
         Look::Maple => (strip!("maple"), ["扶正镜框", "埋进格纹围巾", "请吃肉桂卷"]),
         Look::Minto => (strip!("minto"), ["单眼放大镜", "指尖碰一碰", "抱紧小拼图"]),
+        Look::Matsuri => (strip!("matsuri"), ["捂耳听花火", "狐面藏笑", "摇响神乐铃"]),
+        Look::Helios => (strip!("helios"), ["偶遇瓢虫", "躲在花后", "分享相片"]),
+        Look::Flurry => (strip!("flurry"), ["鼻尖落雪", "围巾里偷看", "递上红心"]),
+        Look::Rosin => (strip!("rosin"), ["琴弦断了", "红着脸托腮", "俯身谢幕"]),
+        Look::Lumen => (strip!("lumen"), ["接住眼镜", "轻嗅铃兰", "送你小树苗"]),
+        Look::Noir => (strip!("noir"), ["纸牌贴额头", "牌后眨眼", "变出白鸽"]),
     }
 }
 

@@ -5,6 +5,8 @@ use std::{env, path::PathBuf};
 
 // 80 DIP at 150% mascot size on a 200% display.
 const TILE: u32 = 240;
+// Four-row portraits carry their own desktop-only reactions in the last row.
+const STORY_PORTRAITS: [&str; 6] = ["matsuri", "helios", "flurry", "rosin", "lumen", "noir"];
 
 fn tile(src: &image::DynamicImage, key: &str, x: &[u32], y: &[u32]) -> image::RgbaImage {
     let mut tile = src
@@ -13,7 +15,9 @@ fn tile(src: &image::DynamicImage, key: &str, x: &[u32], y: &[u32]) -> image::Rg
         .into_rgba8();
     // A soft oval crop keeps the ends of long hair inside the
     // portrait, even where it meets the neighbouring tile.
-    if matches!(key, "mint" | "nova" | "lyra" | "tide" | "kite" | "maple") {
+    if STORY_PORTRAITS.contains(&key)
+        || matches!(key, "mint" | "nova" | "lyra" | "tide" | "kite" | "maple")
+    {
         let (tile_w, tile_h) = (tile.width() as f32, tile.height() as f32);
         for (x, y, pixel) in tile.enumerate_pixels_mut() {
             let dx = (x as f32 + 0.5 - 0.5 * tile_w) / (0.49 * tile_w);
@@ -30,13 +34,24 @@ fn main() {
     for key in [
         "cat", "star", "peach", "dj", "cake", "panda", "gpt", "grok", "gemini", "deepseek", "qwen",
         "clay", "mint", "nova", "lyra", "tide", "kite", "maple", "minto",
-    ] {
+    ]
+    .into_iter()
+    .chain(STORY_PORTRAITS)
+    {
         let path = format!("../../assets/mascot/taotao-{key}-v1.png");
         println!("cargo:rerun-if-changed={path}");
         let src = image::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         assert!(src.color().has_alpha(), "{path}");
         let mut packed = image::RgbaImage::new(3 * TILE, 3 * TILE);
-        let (w, h) = (src.width(), src.height());
+        let w = src.width();
+        let h = if STORY_PORTRAITS.contains(&key) {
+            assert!(w % 3 == 0 && src.height() == 4 * (w / 3), "{path}");
+            let strip = reaction_strip(&src, key, w, w / 3);
+            strip.save(out.join(format!("gesture-{key}.png"))).unwrap();
+            w
+        } else {
+            src.height()
+        };
         // The horizontal gutters of some sheets are slightly above centre.
         let ys = match key {
             "mint" | "maple" | "nova" => [0, 416, 834, h],
@@ -77,14 +92,18 @@ fn main() {
             "{path}"
         );
         for (row, key) in names.iter().enumerate() {
-            let mut strip = image::RgbaImage::new(3 * TILE, TILE);
-            let top = side * row as u32;
-            for col in 0..3 {
-                let left = col * side;
-                let frame = tile(&src, key, &[left, left + side], &[top, top + side]);
-                image::imageops::replace(&mut strip, &frame, (col * TILE).into(), 0);
-            }
+            let strip = reaction_strip(&src, key, side * row as u32, side);
             strip.save(out.join(format!("gesture-{key}.png"))).unwrap();
         }
     }
+}
+
+fn reaction_strip(src: &image::DynamicImage, key: &str, top: u32, side: u32) -> image::RgbaImage {
+    let mut strip = image::RgbaImage::new(3 * TILE, TILE);
+    for col in 0..3 {
+        let left = col * side;
+        let frame = tile(src, key, &[left, left + side], &[top, top + side]);
+        image::imageops::replace(&mut strip, &frame, (col * TILE).into(), 0);
+    }
+    strip
 }
