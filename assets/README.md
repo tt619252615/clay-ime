@@ -69,6 +69,8 @@ foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions', 'stori
 }
 ```
 
+`stories`、`voyage`、`typing` 和 `confirm` 四段动图导出后用 [gifsicle](https://www.lcdf.org/gifsicle/) 压缩，文件约小一半，人物和文字看不出差别，只有刚开始淡入的浅色道具会晚几帧出现。重新导出后照此处理，例如 `gifsicle -b -O3 --colors 192 assets/previews/looks-confirm.gif`（`-b` 直接改写原文件）。
+
 ### 素纸与墨夜预览
 
 在 Windows 仓库根目录运行以下命令。示例直接调用候选条和桌面陶陶的绘制代码，使用示例文字，不注册输入法，也不会更改桌面设置。
