@@ -130,6 +130,18 @@ struct Content {
     tracking_leave: bool,
     theme_checked: Option<Instant>,
 }
+impl Content {
+    fn refresh_appearance(&mut self) {
+        let look = theme::current_look();
+        self.skin.theme = theme::current();
+        self.skin.set_look(look);
+        if self.skin.prefs.mascot {
+            warm_assets(look);
+        }
+        self.theme_checked = Some(Instant::now());
+    }
+}
+
 pub struct CandidateUi {
     hwnd: HWND,
     content: Box<Content>,
@@ -371,25 +383,20 @@ impl CandidateUi {
         self.reveal();
     }
     fn reveal(&mut self) {
-        // Follow a Windows light/dark switch without polling: re-read the
-        // (cheap) registry value at most every two seconds while in use.
-        if self
-            .content
-            .theme_checked
-            .is_none_or(|at| at.elapsed().as_secs() >= 2)
+        // Menu changes also notify existing windows. Recheck on a fresh
+        // composition in case a notification was blocked by the host.
+        if !self.content.visible
+            || self
+                .content
+                .theme_checked
+                .is_none_or(|at| at.elapsed().as_secs() >= 2)
         {
-            self.content.theme_checked = Some(Instant::now());
-            self.content.skin.theme = theme::current();
-            if self.content.skin.prefs.mascot {
-                let look = theme::current_look();
-                warm_assets(look);
-                self.content.skin.set_look(look);
-            }
+            self.content.refresh_appearance();
         }
         unsafe {
             if self.hwnd.is_null() {
                 static CLASS: OnceLock<u16> = OnceLock::new();
-                let class = wide("TaotaoNativeCandidateV3");
+                let class = wide(theme::CANDIDATE_CLASS);
                 let mut module = std::ptr::null_mut();
                 GetModuleHandleExW(
                     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -437,7 +444,7 @@ impl CandidateUi {
         }
     }
     pub fn hide(&mut self) {
-        // The draft was output (a hop) or cancelled (just back to idle).
+        // Only a real output gets a confirmation. Cancellation goes straight to idle.
         let output = std::mem::take(&mut self.output);
         self.draft.clear();
         if matches!(
@@ -448,6 +455,7 @@ impl CandidateUi {
                 .set_activity(Activity::Idle, output.then_some(Nudge::Commit));
         }
         self.content.visible = false;
+        self.content.skin.end_draft();
         self.content.pressed = None;
         self.content.skin.hovered = None;
         self.content.skin.selection = None;
@@ -781,11 +789,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             EndPaint(hwnd, &ps);
             0
         }
-        WM_DPICHANGED => {
+        WM_DPICHANGED | theme::WM_CLAY_APPEARANCE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Content;
-            if !ptr.is_null() {
-                layout(hwnd, &mut *ptr);
-                render(hwnd, &mut *ptr);
+            if !ptr.is_null() && (*ptr).visible {
+                let data = &mut *ptr;
+                if msg == theme::WM_CLAY_APPEARANCE {
+                    data.refresh_appearance();
+                }
+                layout(hwnd, data);
+                render(hwnd, data);
+                // Even with animations off, finish loading the new sprite.
+                if data.skin.needs_frames() {
+                    SetTimer(hwnd, 1, 33, Some(frame_timer));
+                }
             }
             0
         }

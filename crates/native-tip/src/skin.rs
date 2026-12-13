@@ -2,6 +2,10 @@
 //! mascot animation. No Win32 in this file: the window (candidate_ui.rs) supplies
 //! a GDI `TextRaster`, and the same paint path can be rendered off-Windows for
 //! visual review. Pixels are premultiplied BGRA.
+#[path = "character_art.rs"]
+mod character_art;
+#[path = "character_colors.rs"]
+mod character_colors;
 #[path = "looks.rs"]
 mod looks;
 use image::{imageops::FilterType, RgbaImage};
@@ -99,20 +103,22 @@ pub enum Theme {
     Dark,
     Paper,
     Ink,
+    Character { dark: bool },
 }
 
 impl Theme {
-    pub fn palette(self) -> &'static Palette {
+    pub fn palette(self, look: Look) -> &'static Palette {
         match self {
             Self::Light => &LIGHT,
             Self::Dark => &DARK,
             Self::Paper => &PAPER,
             Self::Ink => &INK,
+            Self::Character { dark } => character_colors::palette(look, dark),
         }
     }
 
-    pub fn stationery(self) -> bool {
-        matches!(self, Self::Paper | Self::Ink)
+    fn stationery(self) -> bool {
+        matches!(self, Self::Paper | Self::Ink | Self::Character { .. })
     }
 }
 
@@ -189,6 +195,7 @@ pub enum Mood {
     Thinking,
     Success,
     SuccessWave,
+    Typing,
     Heart,
     Nap,
     // The three beats of a look's signature routine.
@@ -259,24 +266,31 @@ fn blend_pixel(a: &image::Rgba<u8>, b: &image::Rgba<u8>, mix: f32) -> ([u8; 3], 
 /// Something the user just did, as Taotao reacts to it. Never carries text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reaction {
-    /// A character joined the draft: she bobs along, leaning left and right
-    /// in turn as if typing with both hands.
+    /// A short tap, or the next beat in a typing run.
     Key,
-    /// Backspace: she leans back and blinks.
+    /// An isolated Backspace gets one brief blink.
     Erase,
-    /// A candidate was picked: a small happy hop and a sparkle.
+    /// A candidate entered the draft. Light the spacebar without changing pose.
     Pick,
-    /// The draft was output: a bigger hop and a few sparkles. Desktop Taotao
-    /// only: the candidate strip is already gone by then.
+    /// The strip has closed. Finish the keystroke on the desktop.
     #[allow(dead_code)]
     Commit,
+    /// The original mascot's third pat still gets a big hop and stars.
+    #[allow(dead_code)]
+    Celebrate,
     /// 中/英 switched: she glances toward the mode badge.
     Glance,
 }
 /// How long one reaction can still move her, in seconds.
 const MOTION_SECONDS: f32 = 1.2;
-const PICK_HOP: f32 = 0.36;
-const COMMIT_HOP: f32 = 0.46;
+/// The common clock only handles the hand-off from typing. The desktop
+/// renderer chooses the character's pose and the length of her reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Confirmation {
+    HoldKeys,
+    Pause,
+    Reply(f32),
+}
 const SPARKLE_SECONDS: f32 = 0.75;
 /// One sparkle, in DIPs relative to the anchor the caller chooses (her head).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -286,17 +300,13 @@ pub struct Sparkle {
     pub radius: f32,
     pub alpha: f32,
 }
-/// Recent reactions, each a short impulse response. Her pose is their sum, a
-/// pure function of time: a key typed mid-bounce adds to the motion instead
-/// of restarting it, so fast typing flows instead of snapping her back down.
+/// Repeated keys share one pose. Take the largest active tap, never the
+/// sum, so typing faster cannot amplify the displacement.
 #[derive(Clone, Debug, Default)]
 pub struct Motion {
     kicks: Vec<(Instant, Reaction, f32)>,
     side: f32,
-}
-/// Damped oscillation that starts at rest: no jump when it is added.
-fn ring(t: f32, hz: f32, decay: f32) -> f32 {
-    (t * std::f32::consts::TAU * hz).sin() * (-t / decay).exp()
+    keyboard: bool,
 }
 /// One smooth bump of length `seconds`.
 fn pulse(t: f32, seconds: f32) -> f32 {
@@ -306,34 +316,39 @@ fn pulse(t: f32, seconds: f32) -> f32 {
         0.0
     }
 }
-/// Ballistic hop height (0..1) of length `seconds`.
-fn hop_arc(t: f32, seconds: f32) -> f32 {
-    if (0.0..seconds).contains(&t) {
-        (t / seconds * std::f32::consts::PI).sin()
-    } else {
-        0.0
-    }
-}
-/// Vertical scale through a hop: stretched while moving fast, squashed on
-/// landing, settling back to 1.
-fn hop_squash(t: f32, seconds: f32, amount: f32) -> f32 {
-    if t < 0.0 {
-        1.0
-    } else if t < seconds {
-        1.0 + amount * 0.6 * (t / seconds * std::f32::consts::PI).cos().abs()
-    } else {
-        1.0 - amount * pulse(t - seconds, 0.2)
-    }
-}
+
 impl Motion {
     pub fn kick(&mut self, reaction: Reaction) {
         self.kick_at(reaction, Instant::now());
     }
-    fn kick_at(&mut self, reaction: Reaction, at: Instant) {
+    pub(crate) fn kick_at(&mut self, reaction: Reaction, at: Instant) {
         self.kicks
             .retain(|(t, _, _)| at.saturating_duration_since(*t).as_secs_f32() < MOTION_SECONDS);
         if self.kicks.len() >= 16 {
             self.kicks.remove(0);
+        }
+        let held = self.typing_at(at);
+        let finishing = self.confirmation_at(at);
+        self.keyboard = match reaction {
+            Reaction::Key | Reaction::Erase => {
+                held || finishing == Some(Confirmation::HoldKeys)
+                    || self.kicks.last().is_some_and(|(last, r, _)| {
+                        matches!(r, Reaction::Key | Reaction::Erase)
+                            && at.saturating_duration_since(*last).as_millis() <= 450
+                    })
+            }
+            Reaction::Pick | Reaction::Commit => held,
+            _ => false,
+        };
+        // The last tap must not lift her as she accepts a word. A new
+        // keystroke can take over the held keyboard without a resting frame.
+        if finishing.is_some()
+            || matches!(
+                reaction,
+                Reaction::Pick | Reaction::Commit | Reaction::Celebrate
+            )
+        {
+            self.kicks.clear();
         }
         if reaction == Reaction::Key {
             self.side = if self.side > 0.0 { -1.0 } else { 1.0 };
@@ -352,55 +367,71 @@ impl Motion {
     pub fn moving(&self) -> bool {
         self.live().next().is_some()
     }
-    /// Upward offset in DIPs (negative: a dip).
+    fn typing_at(&self, now: Instant) -> bool {
+        self.keyboard
+            && self.kicks.last().is_some_and(|(at, r, _)| {
+                *r != Reaction::Commit && now.saturating_duration_since(*at).as_millis() < 800
+            })
+    }
+    pub fn typing(&self) -> bool {
+        self.typing_at(Instant::now())
+    }
+    // Commit only finishes a pose that was already on screen. A slow
+    // confirmation from rest never brings the keyboard back.
+    fn confirmation_at(&self, now: Instant) -> Option<Confirmation> {
+        let &(at, Reaction::Commit, _) = self.kicks.last()? else {
+            return None;
+        };
+        let t = now.saturating_duration_since(at).as_secs_f32();
+        let settle = if self.keyboard { 0.32 } else { 0.12 };
+        if t >= MOTION_SECONDS {
+            None
+        } else if t >= settle {
+            Some(Confirmation::Reply(t - settle))
+        } else if self.keyboard {
+            Some(Confirmation::HoldKeys)
+        } else {
+            Some(Confirmation::Pause)
+        }
+    }
+    #[allow(dead_code)]
+    pub fn confirmation(&self) -> Option<Confirmation> {
+        self.confirmation_at(Instant::now())
+    }
+    // Two keys under her hands and a short glow on the spacebar.
+    pub fn keys(&self) -> [f32; 3] {
+        let mut lights = [0.0f32; 3];
+        for (t, action, side) in self.live() {
+            if matches!(action, Reaction::Key | Reaction::Erase) {
+                let i = usize::from(side > 0.);
+                lights[i] = lights[i].max(pulse(t, 0.24));
+            } else if matches!(action, Reaction::Pick | Reaction::Commit) {
+                lights[2] = pulse(t, 0.29);
+            }
+        }
+        lights
+    }
     pub fn lift(&self) -> f32 {
-        self.live()
-            .map(|(t, reaction, _)| match reaction {
-                Reaction::Key => -2.4 * ring(t, 5.0, 0.11),
-                Reaction::Erase => 1.2 * ring(t, 4.0, 0.12),
-                Reaction::Pick => 6.0 * hop_arc(t, PICK_HOP),
-                Reaction::Commit => 9.0 * hop_arc(t, COMMIT_HOP),
-                Reaction::Glance => 0.0,
-            })
-            .sum::<f32>()
-            .clamp(-3.5, 14.0)
+        let mut dip = 0.0f32;
+        let mut rise = 0.0f32;
+        for (t, reaction, _) in self.live() {
+            match reaction {
+                Reaction::Key => dip = dip.max(1.1 * pulse(t, 0.26)),
+                Reaction::Erase => rise = rise.max(0.9 * pulse(t, 0.3)),
+                Reaction::Celebrate => rise = rise.max(4.0 * pulse(t, 0.46)),
+                Reaction::Pick | Reaction::Commit | Reaction::Glance => {}
+            }
+        }
+        rise - dip
     }
-    /// Lean as a shear: how far her top moves per unit of height (positive:
-    /// to the right).
     pub fn lean(&self) -> f32 {
-        self.live()
-            .map(|(t, reaction, side)| match reaction {
-                Reaction::Key => 0.035 * side * ring(t, 3.2, 0.16),
-                Reaction::Erase => 0.07 * pulse(t, 0.5),
-                Reaction::Glance => -0.08 * pulse(t, 0.9),
-                Reaction::Pick | Reaction::Commit => 0.0,
-            })
-            .sum::<f32>()
-            .clamp(-0.12, 0.12)
+        self.glance().map_or(0., |t| -0.033 * pulse(t, 1.))
     }
-    /// Vertical scale (squash and stretch).
-    pub fn squash(&self) -> f32 {
-        self.live()
-            .map(|(t, reaction, _)| match reaction {
-                Reaction::Pick => hop_squash(t, PICK_HOP, 0.06) - 1.0,
-                Reaction::Commit => hop_squash(t, COMMIT_HOP, 0.08) - 1.0,
-                Reaction::Key => -0.012 * ring(t, 5.0, 0.11),
-                _ => 0.0,
-            })
-            .sum::<f32>()
-            .clamp(-0.1, 0.1)
-            + 1.0
-    }
-    /// She winces (closed eyes) right after a Backspace.
     pub fn wincing(&self) -> bool {
-        self.live()
-            .any(|(t, reaction, _)| reaction == Reaction::Erase && t < 0.18)
-    }
-    /// A new keystroke immediately takes precedence over a pick or commit.
-    pub fn celebrating(&self) -> bool {
-        self.kicks.last().is_some_and(|(at, reaction, _)| {
-            matches!(reaction, Reaction::Pick | Reaction::Commit) && at.elapsed().as_millis() < 380
-        })
+        !self.typing()
+            && self.kicks.last().is_some_and(|(at, reaction, _)| {
+                *reaction == Reaction::Erase && at.elapsed().as_millis() < 115
+            })
     }
     /// Progress (0..1) of the latest glance, for desktop Taotao's badge ring.
     #[allow(dead_code)]
@@ -415,13 +446,26 @@ impl Motion {
         const SPOTS: [(f32, f32, f32); 3] =
             [(-11.0, -3.0, 6.5), (9.0, -17.0, 5.0), (-23.0, 11.0, 4.2)];
         let mut out = Vec::new();
-        for (t, reaction, _) in self.live() {
-            let count = match reaction {
-                Reaction::Pick => 1,
-                Reaction::Commit => 3,
-                _ => 0,
-            };
-            for (index, (dx, dy, radius)) in SPOTS.iter().take(count).enumerate() {
+        // One burst per selection, even if several picks arrive together.
+        if let Some((t, reaction, _)) = self
+            .live()
+            .filter(|(_, r, _)| matches!(r, Reaction::Pick | Reaction::Celebrate))
+            .last()
+        {
+            if reaction == Reaction::Pick {
+                // A small glint just outside the silhouette, clear of her eyes.
+                if t < 0.44 {
+                    let k = t / 0.44;
+                    out.push(Sparkle {
+                        dx: -18.0 - 3.0 * k,
+                        dy: 13.0 - 8.0 * k,
+                        radius: 4.8 * (1.0 - (1.0 - k).powi(6)),
+                        alpha: 1.0 - k * k,
+                    });
+                }
+                return out;
+            }
+            for (index, (dx, dy, radius)) in SPOTS.iter().enumerate() {
                 let t = t - index as f32 * 0.07;
                 if !(0.0..SPARKLE_SECONDS).contains(&t) {
                     continue;
@@ -481,7 +525,7 @@ fn sprite_cell(mood: Mood) -> &'static OnceLock<Option<RgbaImage>> {
         Mood::Success => &SUCCESS,
         Mood::SuccessWave => &WAVE,
         Mood::Heart | Mood::Nap => &BLINK,
-        Mood::Intro | Mood::Action | Mood::Finale => &PEEK,
+        Mood::Typing | Mood::Intro | Mood::Action | Mood::Finale => &PEEK,
     }
 }
 fn sprite_bytes(mood: Mood) -> &'static [u8] {
@@ -492,7 +536,7 @@ fn sprite_bytes(mood: Mood) -> &'static [u8] {
         Mood::Success => include_bytes!("../../../assets/mascot/taotao-success-v1.png"),
         Mood::SuccessWave => include_bytes!("../../../assets/mascot/taotao-success-wave-v1.png"),
         Mood::Heart | Mood::Nap => sprite_bytes(Mood::Blink),
-        Mood::Intro | Mood::Action | Mood::Finale => sprite_bytes(Mood::Peek),
+        Mood::Typing | Mood::Intro | Mood::Action | Mood::Finale => sprite_bytes(Mood::Peek),
     }
 }
 fn decode_sprite(mood: Mood) -> Result<RgbaImage, image::ImageError> {
@@ -572,7 +616,9 @@ pub fn warm_sprites_in_background(look: Look) {
         .spawn(move || {
             let result = std::panic::catch_unwind(|| {
                 if look != Look::Classic {
-                    return look.load_sheet();
+                    let ok = look.load_sheet();
+                    look.load_keyboard();
+                    return ok;
                 }
                 for mood in [
                     Mood::Peek,
@@ -588,6 +634,7 @@ pub fn warm_sprites_in_background(look: Look) {
                         return false;
                     }
                 }
+                look.load_keyboard();
                 true
             });
             state.store(
@@ -652,6 +699,15 @@ impl Canvas {
         }
     }
     pub fn round(&mut self, rect: [f32; 4], radius: f32, color: [u8; 3], alpha: f32) {
+        self.round_fill(rect, radius, |_, _| color, alpha);
+    }
+    fn round_fill(
+        &mut self,
+        rect: [f32; 4],
+        radius: f32,
+        color: impl Fn(f32, f32) -> [u8; 3],
+        alpha: f32,
+    ) {
         let [l, t, r, b] = rect;
         let radius = radius.min((r - l) * 0.5).min((b - t) * 0.5).max(0.0);
         let cx = (l + r) * 0.5;
@@ -663,7 +719,12 @@ impl Canvas {
                 let qx = ((x as f32 + 0.5 - cx).abs() - hx).max(0.0);
                 let qy = ((y as f32 + 0.5 - cy).abs() - hy).max(0.0);
                 let d = (qx * qx + qy * qy).sqrt() - radius;
-                self.over(x, y, color, alpha * (0.5 - d).clamp(0.0, 1.0));
+                self.over(
+                    x,
+                    y,
+                    color(x as f32, y as f32),
+                    alpha * (0.5 - d).clamp(0.0, 1.0),
+                );
             }
         }
     }
@@ -731,6 +792,32 @@ impl Canvas {
                 let color = [0, 1, 2].map(|k| (p[k] / p[3]).round().clamp(0.0, 255.0) as u8);
                 self.over(start + x + 1, y, color, p[3] * alpha);
             }
+        }
+    }
+    /// Highlights on the keycaps, below the hands.
+    pub fn key_lights(
+        &mut self,
+        left: f32,
+        bottom: f32,
+        width: f32,
+        lights: [f32; 3],
+        color: [u8; 3],
+    ) {
+        for ((fraction, span), intensity) in
+            [(0.38, 1.), (0.62, 1.), (0.5, 2.1)].into_iter().zip(lights)
+        {
+            if intensity <= 0. {
+                continue;
+            }
+            let x = left + fraction * width;
+            let y = bottom - width * 0.072;
+            let r = width * 0.034;
+            self.round(
+                [x - r * span, y - r * 0.70, x + r * span, y + r * 0.70],
+                0.4 * r,
+                color,
+                0.83 * intensity,
+            );
         }
     }
     /// A circle outline of stroke `width` (desktop Taotao's badge).
@@ -1005,6 +1092,9 @@ pub struct Skin {
     pub selection: Option<SelectionView>,
     /// Her reactions to typing (see `react`).
     pub motion: Motion,
+    /// Width in DIPs for the current composition only, so selecting a
+    /// candidate doesn't pull the mascot left when the row folds away.
+    draft_width: f32,
     revision: u64,
     geom: Geometry,
     sprites: Vec<(Mood, u32, RgbaImage)>,
@@ -1036,6 +1126,7 @@ impl Skin {
             hovered: None,
             selection: None,
             motion: Motion::default(),
+            draft_width: 0.,
             revision: 0,
             geom: Geometry::default(),
             sprites: vec![],
@@ -1047,6 +1138,7 @@ impl Skin {
         if self.look != look {
             self.look = look;
             self.sprites.clear();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
     /// React to what the user just did (no-op with animations off).
@@ -1055,11 +1147,15 @@ impl Skin {
             self.motion.kick(reaction);
         }
     }
+    pub fn end_draft(&mut self) {
+        self.draft_width = 0.;
+        self.motion = Motion::default();
+    }
     pub fn compact(&self) -> bool {
         self.selection.is_none() && (self.mood != Mood::Peek || self.mode_hint)
     }
     fn palette(&self) -> &'static Palette {
-        self.theme.palette()
+        self.theme.palette(self.look)
     }
     fn selection_pending(&self) -> bool {
         self.selection.as_ref().is_some_and(SelectionView::pending)
@@ -1103,6 +1199,7 @@ impl Skin {
         if self.hovered.is_none()
             && hovered.is_some()
             && self.mood == Mood::Peek
+            && !self.motion.typing()
             && self.motion.glance().is_none()
         {
             self.react(Reaction::Glance);
@@ -1231,6 +1328,14 @@ impl Skin {
         let px = |v: f32| (v * s).round() as i32;
         let compact = self.compact();
         let mascot = self.prefs.mascot;
+        let steady = mascot
+            && self.prefs.animations
+            && !compact
+            && self.selection.is_none()
+            && !self.text.is_empty();
+        if !steady {
+            self.draft_width = 0.;
+        }
         let sprite_w = p(if compact { SPRITE_W_COMPACT } else { SPRITE_W }).round();
         let top_space = if mascot {
             let room = if self.prefs.animations { HOP_ROOM } else { 0.0 };
@@ -1319,7 +1424,10 @@ impl Skin {
             };
             let hint_w = raster.measure(&hint, px(HINT_PX), false) as f32;
             card_w = (row1_w.max(row2_w).max(hint_w) + 2.0 * p(PAD_X))
-                .clamp(p(MIN_CARD_W).min(max_card), max_card);
+                .clamp(p(MIN_CARD_W.max(self.draft_width)).min(max_card), max_card);
+            if steady {
+                self.draft_width = card_w / s;
+            }
             // Without candidates (finished draft, error) the candidate row collapses.
             let row2_h = if cells.is_empty() {
                 0.0
@@ -1512,7 +1620,12 @@ impl Skin {
             c.edge,
             1.0,
         );
-        canvas.round([l, t, r, b], p(14.0), c.paper, 1.0);
+        canvas.paper([l, t, r, b], p(14.0), self.theme, self.look, s);
+        if self.prefs.mascot && !self.geom.compact && matches!(self.theme, Theme::Character { .. })
+        {
+            // Entirely inside the first row's existing sprite reserve.
+            character_art::emblem(canvas, self.look, c, r - p(45.), t + p(21.), s);
+        }
     }
 
     fn paint_base(&self, raster: &mut dyn TextRaster, title: &str) -> Canvas {
@@ -1563,10 +1676,11 @@ impl Skin {
             return canvas;
         }
         let translate = self.input_mode == InputMode::Translate;
+        let character = matches!(self.theme, Theme::Character { .. });
         let solid = self.theme.stationery() && self.input_mode == InputMode::Chinese;
         canvas.round(
             g.chip,
-            p(6.0),
+            p(if character { 9. } else { 6. }),
             if solid {
                 c.accent
             } else if translate {
@@ -1648,7 +1762,12 @@ impl Skin {
         let [l, _, r, _] = g.card;
         let left = (l + p(PAD_X)) as i32;
         let right = (r - p(PAD_X)) as i32;
-        canvas.round(g.chip, p(6.0), c.chip_tr, 1.0);
+        let radius = if matches!(self.theme, Theme::Character { .. }) {
+            9.
+        } else {
+            6.
+        };
+        canvas.round(g.chip, p(radius), c.chip_tr, 1.0);
         let [cl, ct, cr, cb] = g.chip;
         raster.draw(
             canvas,
@@ -1924,17 +2043,23 @@ impl Skin {
             } else {
                 1.0
             };
-            canvas.round(
-                [
-                    left,
-                    self.geom.row2.0 + p(2.0),
-                    left + width,
-                    self.geom.row2.1 - p(2.0),
-                ],
-                p(9.0),
-                c.pill,
-                breathe,
-            );
+            let top = self.geom.row2.0 + p(2.);
+            let bottom = self.geom.row2.1 - p(2.);
+            let rect = [left, top, left + width, bottom];
+            if matches!(self.theme, Theme::Character { .. }) {
+                // A hairline rim stays with the moving highlight. Text and
+                // hit boxes remain fixed even in the middle of a slide.
+                let d = p(1.);
+                canvas.round(rect, p(9.), c.accent, 0.37 * breathe);
+                canvas.round(
+                    [left + d, top + d, left + width - d, bottom - d],
+                    p(8.),
+                    c.pill,
+                    1.,
+                );
+            } else {
+                canvas.round(rect, p(9.), c.pill, breathe);
+            }
             if let Some((_, layer)) = &self.layer_b {
                 canvas.composite(layer);
             }
@@ -1944,18 +2069,21 @@ impl Skin {
             if self.sprites.len() >= 10 {
                 self.sprites.clear();
             }
+            let keys = self.prefs.animations
+                && self.mood == Mood::Peek
+                && !self.mode_hint
+                && self.selection.is_none()
+                && self.motion.typing()
+                && self.look.ready(Mood::Typing).is_some();
+            // Keep the original's keyboard centred at the same width as
+            // her idle frame. The square sheet already includes padding.
             let width = if self.look == Look::Classic {
                 self.geom.sprite_w
             } else {
-                // Square costume tiles include the headwear and hands.
                 (self.geom.sprite_w as f32 * SPRITE_ASPECT).round() as u32
             };
-            let frame_mood = if self.look != Look::Classic
-                && self.mood == Mood::Peek
-                && self.prefs.animations
-                && self.motion.celebrating()
-            {
-                Mood::Heart
+            let frame_mood = if keys {
+                Mood::Typing
             } else if self.mood == Mood::Peek
                 && self.prefs.animations
                 && (((elapsed % 4.2) > 3.80 && (elapsed % 4.2) < 3.94) || self.motion.wincing())
@@ -1988,9 +2116,11 @@ impl Skin {
                 // Never above the window: her head would be cut off.
                 let bottom = if self.look.portrait() {
                     card_top
+                } else if keys {
+                    // Keep her hands at their normal height when the keyboard appears.
+                    rest.max(image.height() as f32)
                 } else {
-                    (rest + bob - p(self.motion.lift()))
-                        .max(image.height() as f32 * self.motion.squash())
+                    (rest + bob - p(self.motion.lift())).max(image.height() as f32)
                 };
                 let wave = has_wave.then(|| {
                     &self
@@ -2005,11 +2135,14 @@ impl Skin {
                     wave.map(|wave| (wave, wave_mix(elapsed))),
                     left,
                     bottom,
-                    self.motion.squash(),
+                    1.,
                     self.motion.lean(),
                     false,
                     1.0,
                 );
+                if keys {
+                    canvas.key_lights(left, bottom, width as f32, self.motion.keys(), c.accent);
+                }
                 // Sparkles by her head, on the side facing the candidates.
                 let head_x = left + image.width() as f32 * 0.22;
                 let head_y = bottom - image.height() as f32 * 0.78;
@@ -2205,9 +2338,8 @@ mod tests {
     struct Mono;
     #[test]
     fn costumes_have_nine_distinct_frames_and_switch_without_stale_pixels() {
-        let mut strip = preview_skin("candidate", 1.0);
-        strip.prefs.animations = false;
-        let mut previous = Vec::new();
+        let mut views = ["candidate", "selection-pending", "selection-ink"]
+            .map(|name| (name, preview_skin(name, 1.0), Vec::new()));
         for (look, key, _) in LOOKS.into_iter().skip(1) {
             assert!(look.load_sheet(), "{key}");
             let mut seen = std::collections::HashSet::new();
@@ -2230,13 +2362,15 @@ mod tests {
                 assert!(solid > tile.as_raw().len() / 16, "{key} {mood:?} ({solid})");
                 assert!(seen.insert(tile.as_raw()), "{key} {mood:?}");
             }
-            strip.set_look(look);
-            assert!(strip.sprites.is_empty());
-            strip.layout(&mut Mono, 1920);
-            let pixels = strip.paint(&mut Mono).pixels;
-            assert!(!strip.sprites.is_empty());
-            assert!(pixels != previous, "{key}");
-            previous = pixels;
+            for (scenario, strip, previous) in &mut views {
+                strip.set_look(look);
+                assert!(strip.sprites.is_empty());
+                strip.layout(&mut Mono, 1920);
+                let pixels = strip.paint(&mut Mono).pixels;
+                assert!(!strip.sprites.is_empty(), "{scenario} {key}");
+                assert!(pixels != *previous, "{scenario} {key}");
+                *previous = pixels;
+            }
         }
     }
     impl TextRaster for Mono {
@@ -2325,7 +2459,13 @@ mod tests {
             let hits = |s: &Skin| (0..size.0).map(|x| s.hit_test(x, y)).collect::<Vec<_>>();
             let expected = hits(&strip);
             let mut pixels = strip.paint(&mut Mono).pixels;
-            for theme in [Theme::Paper, Theme::Ink] {
+            strip.set_look(Look::Aria);
+            for theme in [
+                Theme::Paper,
+                Theme::Ink,
+                Theme::Character { dark: false },
+                Theme::Character { dark: true },
+            ] {
                 strip.theme = theme;
                 assert_eq!(strip.layout(&mut Mono, 1920), size);
                 assert_eq!(hits(&strip), expected);
@@ -2336,7 +2476,7 @@ mod tests {
         }
     }
     #[test]
-    fn paper_and_ink_keep_small_labels_legible() {
+    fn stationery_and_character_palettes_keep_small_labels_legible() {
         fn luminance(rgb: [u8; 3]) -> f32 {
             let [r, g, b] = rgb.map(|v| {
                 let x = f32::from(v) / 255.0;
@@ -2348,13 +2488,18 @@ mod tests {
             });
             0.2126 * r + 0.7152 * g + 0.0722 * b
         }
-        for c in [PAPER, INK] {
+        let characters = LOOKS.into_iter().flat_map(|(look, _, _)| {
+            [false, true].map(move |dark| *Theme::Character { dark }.palette(look))
+        });
+        for c in [PAPER, INK].into_iter().chain(characters) {
             for (a, b) in [
                 (c.paper, c.accent),
                 (c.ink_faint, c.paper),
                 (c.ink_faint, c.hover),
                 (c.ink_faint, c.pill),
                 (c.accent, c.chip_tr),
+                (c.ink, c.pill),
+                (c.ink_soft, c.pill),
                 (c.ink_soft, c.chip_zh),
                 (c.notice, c.paper),
             ] {
@@ -2363,6 +2508,82 @@ mod tests {
                     (x.max(y) + 0.05) / (x.min(y) + 0.05) >= 4.5,
                     "{a:?} on {b:?}"
                 );
+            }
+        }
+    }
+    #[test]
+    fn each_emblem_fits_in_the_reserved_space_and_disappears_with_the_mascot() {
+        for scale in [0.75, 1., 1.5, 2.25, 4.] {
+            let mut marks = std::collections::HashSet::new();
+            for (look, key, _) in LOOKS {
+                let mut canvas = Canvas::new((80. * scale) as i32, (30. * scale) as i32);
+                // Same primary colour for every look so colour alone
+                // can't hide a missing pictogram.
+                character_art::emblem(&mut canvas, look, &LIGHT, 40. * scale, 15. * scale, scale);
+                let mut mask = Vec::new();
+                for (i, pixel) in canvas.pixels.chunks_exact(4).enumerate() {
+                    if pixel[3] != 0 {
+                        let x = (i % canvas.width as usize) as f32 / scale;
+                        let y = (i / canvas.width as usize) as f32 / scale;
+                        assert!((6.0..74.).contains(&x) && (5.0..25.).contains(&y), "{key}");
+                        if (30.0..50.0).contains(&x) {
+                            mask.push((i, pixel[3]));
+                        }
+                    }
+                }
+                assert!(!mask.is_empty() && marks.insert(mask), "{key}");
+            }
+        }
+        for scenario in ["candidate", "selection"] {
+            let mut strip = preview_skin(scenario, 1.);
+            strip.set_look(Look::Celadon);
+            strip.theme = Theme::Character { dark: false };
+            for visible in [true, false] {
+                strip.prefs.mascot = visible;
+                strip.layout(&mut Mono, 1280);
+                let g = &strip.geom;
+                let mut actual = Canvas::new(g.width, g.height);
+                strip.paint_card(&mut actual);
+                let mut plain = actual.clone();
+                plain.paper(g.card, 14., strip.theme, strip.look, 1.);
+                let mut changed = false;
+                for y in g.card[1] as i32 + 2..g.card[1] as i32 + 34 {
+                    for x in g.card[2] as i32 - 80..g.card[2] as i32 - 15 {
+                        let i = 4 * (y * g.width + x) as usize;
+                        changed |= actual.pixels[i..i + 4] != plain.pixels[i..i + 4];
+                    }
+                }
+                assert_eq!(visible, changed);
+            }
+        }
+    }
+    #[test]
+    fn character_colors_update_with_hidden_sprites_and_fixed_themes_stay_fixed() {
+        for scenario in ["candidate", "translate", "selection", "thinking"] {
+            let mut strip = preview_skin(scenario, 1.0);
+            strip.prefs.mascot = false;
+            for dark in [false, true] {
+                strip.theme = Theme::Character { dark };
+                strip.layout(&mut Mono, 1920);
+                let mut accents = std::collections::HashSet::new();
+                let mut previous = Vec::new();
+                for (look, key, _) in LOOKS {
+                    strip.set_look(look);
+                    assert!(accents.insert(strip.palette().accent), "{key}");
+                    let pixels = strip.paint(&mut Mono).pixels;
+                    assert!(pixels != previous, "{scenario} {key}");
+                    assert!(strip.sprites.is_empty());
+                    previous = pixels;
+                }
+            }
+            for fixed in [Theme::Light, Theme::Dark, Theme::Paper, Theme::Ink] {
+                strip.theme = fixed;
+                strip.layout(&mut Mono, 1920);
+                let initial = strip.paint(&mut Mono).pixels;
+                strip.set_look(Look::Flurry);
+                assert!(strip.paint(&mut Mono).pixels == initial);
+                strip.set_look(Look::Matsuri);
+                assert!(strip.paint(&mut Mono).pixels == initial);
             }
         }
     }
@@ -2529,7 +2750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_typed_mid_bounce_adds_to_the_motion_without_a_jump() {
+    fn a_key_typed_mid_tap_keeps_the_face_stable() {
         let now = Instant::now();
         let mut motion = Motion::default();
         motion.kick_at(Reaction::Key, now - std::time::Duration::from_millis(40));
@@ -2538,25 +2759,137 @@ mod tests {
         let after = (motion.lift(), motion.lean());
         assert!((before.0 - after.0).abs() < 0.2, "{before:?} {after:?}");
         assert!((before.1 - after.1).abs() < 0.01, "{before:?} {after:?}");
-        // Consecutive keys lean to alternate sides.
+        // Keyboard lights alternate without shearing the face.
         assert_eq!(motion.kicks[0].2, -motion.kicks[1].2);
     }
     #[test]
-    fn a_pick_hops_up_and_settles_back() {
+    fn rapid_input_holds_one_pose_and_never_stacks_displacements() {
+        use std::time::Duration;
         let mut motion = Motion::default();
-        motion.kick_at(
-            Reaction::Pick,
-            Instant::now() - std::time::Duration::from_millis(180),
-        );
-        assert!(motion.lift() > 4.0, "{}", motion.lift());
-        assert!(motion.moving());
+        let now = Instant::now();
+        for i in (1..=40).rev() {
+            let event = if i % 5 == 0 {
+                Reaction::Erase
+            } else {
+                Reaction::Key
+            };
+            motion.kick_at(event, now - Duration::from_millis(i * 10));
+        }
+        assert!(motion.typing_at(now));
+        assert!(!motion.typing_at(now + Duration::from_millis(801)));
+        assert!(!motion.wincing());
+        assert_eq!(motion.lean(), 0.);
+        assert!((-1.1..=0.9).contains(&motion.lift()));
+        assert!(motion.keys().iter().all(|v| (0.0..=1.).contains(v)));
+        for _ in 0..6 {
+            motion.kick(Reaction::Pick);
+        }
+        assert!(motion.sparkles().len() <= 1);
+        motion.kick(Reaction::Commit);
+        assert!(!motion.typing());
+    }
+    #[test]
+    fn keyboard_is_unique_per_look_and_does_not_move_the_candidates() {
+        let mut frames = std::collections::HashSet::new();
+        let mut strip = preview_skin("candidate", 1.5);
+        strip.prefs.animations = true;
+        for (look, key, _) in LOOKS {
+            assert!(look.load_keyboard(), "{key}");
+            let keyboard = look.ready(Mood::Typing).unwrap();
+            assert_eq!(keyboard.dimensions(), (240, 240));
+            assert!(frames.insert(keyboard.as_raw()), "{key}");
+            let opaque = keyboard.pixels().filter(|p| p[3] > 128).count();
+            assert!((12000..55000).contains(&opaque), "{key}");
+            strip.set_look(look);
+            strip.motion = Motion::default();
+            let size = strip.layout(&mut Mono, 1920);
+            strip.react(Reaction::Key);
+            strip.react(Reaction::Key);
+            assert_eq!(strip.layout(&mut Mono, 1920), size);
+            strip.paint(&mut Mono);
+            assert!(
+                strip.sprites.iter().any(|(m, _, _)| *m == Mood::Typing),
+                "{key}"
+            );
+        }
+    }
+    #[test]
+    fn selection_keeps_her_still_and_only_lights_the_spacebar() {
+        use std::time::Duration;
+        let mut motion = Motion::default();
+        let now = Instant::now();
+        motion.kick_at(Reaction::Key, now - Duration::from_millis(220));
+        motion.kick_at(Reaction::Key, now - Duration::from_millis(195));
+        motion.kick_at(Reaction::Pick, now - Duration::from_millis(145));
+        assert_eq!((motion.lift(), motion.lean()), (0., 0.));
+        assert!(motion.typing_at(now));
+        let [a, b, space] = motion.keys();
+        assert_eq!((a, b), (0., 0.));
+        assert!(space > 0.5);
+        assert_eq!(motion.sparkles().len(), 1);
+        motion.kick(Reaction::Commit);
+        assert!(motion.sparkles().is_empty());
+        assert_eq!((motion.lift(), motion.lean()), (0., 0.));
+    }
+    #[test]
+    fn confirmation_continues_the_pose_once_and_yields_to_new_input() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut motion = Motion::default();
+        motion.kick_at(Reaction::Key, start);
+        motion.kick_at(Reaction::Key, at(100));
+        motion.kick_at(Reaction::Commit, at(140));
+        use Confirmation::{HoldKeys, Pause, Reply};
+        let phase = |ms| motion.confirmation_at(at(ms));
+        assert_eq!(phase(140), Some(HoldKeys));
+        assert_eq!(phase(455), Some(HoldKeys));
+        assert!(matches!(phase(510), Some(Reply(t)) if (t-0.05).abs()<0.001));
+        assert_eq!(phase(1341), None);
+        motion.kick_at(Reaction::Key, at(300));
+        assert!(motion.typing_at(at(300)));
+        assert_eq!(motion.confirmation_at(at(300)), None);
+        // After a long pause the keyboard must not reappear.
+        motion.kick_at(Reaction::Commit, at(1200));
+        assert_eq!(motion.confirmation_at(at(1200)), Some(Pause));
+        assert!(matches!(motion.confirmation_at(at(1400)), Some(Reply(t)) if (t-0.08).abs()<0.001));
+        assert_eq!(motion.confirmation_at(at(2401)), None);
+    }
+    #[test]
+    fn pointer_selection_holds_the_keyboard_and_draft_width_until_hide() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut strip = preview_skin("candidate", scale);
+            strip.prefs.animations = true;
+            strip.candidates = vec!["长一点的候选词".into(); 5];
+            strip.react(Reaction::Key);
+            strip.react(Reaction::Key);
+            let (w, h) = strip.layout(&mut Mono, 1920);
+            assert!(strip.set_hover(Hit::Candidate(1)));
+            assert!(strip.motion.typing());
+            assert!(strip.motion.glance().is_none());
+            strip.text = "你好".into();
+            strip.candidates.clear();
+            strip.has_next_page = false;
+            strip.react(Reaction::Pick);
+            let (draft_w, draft_h) = strip.layout(&mut Mono, 1920);
+            assert!(strip.motion.typing());
+            assert_eq!(w, draft_w);
+            assert!(draft_h < h && strip.geom.cells.is_empty());
+            assert!(strip.layout(&mut Mono, 560).0 <= 560);
+            strip.end_draft();
+            assert!(!strip.motion.moving());
+            assert!(strip.layout(&mut Mono, 1920).0 < w);
+        }
+    }
+    #[test]
+    fn an_old_commit_has_no_motion_or_particles() {
         let mut motion = Motion::default();
         motion.kick_at(
             Reaction::Commit,
             Instant::now() - std::time::Duration::from_secs(2),
         );
         assert_eq!(motion.lift(), 0.0);
-        assert_eq!(motion.squash(), 1.0);
+        assert_eq!(motion.lean(), 0.0);
         assert!(!motion.moving());
         assert!(motion.sparkles().is_empty());
     }

@@ -156,6 +156,69 @@ pub(super) fn routine(look: Look) -> Routine {
             [M::Finale, M::Blink],
             (22, 29),
         ),
+        Look::Matsuri => cue(
+            "灯下花火",
+            [1.06, 2.53, 4.58],
+            [(Intro, "借个火"), (Stars, "看天上")],
+            [M::Blink, M::Action],
+            (18, 27),
+        ),
+        Look::Helios => cue(
+            "定格夏天",
+            [1.32, 2.13, 3.68],
+            [(Action, "看镜头"), (Wave, "笑一个")],
+            [M::Peek, M::Action],
+            (14, 21),
+        ),
+        Look::Flurry => cue(
+            "雪兔来信",
+            [1.62, 3.06, 5.26],
+            [(Read, "谁的信"), (Finale, "兔兔来")],
+            [M::Thinking, M::Finale],
+            (21, 30),
+        ),
+        Look::Rosin => cue(
+            "玫瑰小调",
+            [0.83, 3.77, 5.28],
+            [(Intro, "调个音"), (Dance, "跳支舞")],
+            [M::Action, M::Success],
+            (18, 28),
+        ),
+        Look::Lumen => cue(
+            "萤火归林",
+            [1.87, 3.19, 5.45],
+            [(Stars, "有光呀"), (Action, "轻轻捧")],
+            [M::Intro, M::Heart],
+            (22, 30),
+        ),
+        Look::Noir => cue(
+            "帽里藏猫",
+            [1.11, 2.43, 4.06],
+            [(Action, "别眨眼"), (Hop, "喵！")],
+            [M::Success, M::Finale],
+            (15, 22),
+        ),
+        Look::Celadon => cue(
+            "墨鲤游扇",
+            [1.51, 3.42, 5.42],
+            [(Intro, "蘸点墨"), (Sway, "鱼游啦")],
+            [M::Intro, M::Finale],
+            (20, 29),
+        ),
+        Look::Amber => cue(
+            "寻宝奇旅",
+            [1.38, 2.86, 4.53],
+            [(Action, "看罗盘"), (Stars, "发现啦")],
+            [M::Action, M::Intro],
+            (16, 23),
+        ),
+        Look::Aria => cue(
+            "浮海轻歌",
+            [0.94, 3.21, 4.97],
+            [(Hum, "听我唱"), (Bubbles, "咕噜噜")],
+            [M::Heart, M::Finale],
+            (15, 25),
+        ),
         Look::Minto => cue(
             "拼好伙伴",
             [1.74, 2.64, 4.16],
@@ -184,6 +247,10 @@ impl Routine {
             Look::Tide if (3.64..3.98).contains(&t) => Mood::Success,
             Look::Mint if (2.4..2.72).contains(&t) => Mood::Heart,
             Look::Cake if (3.9..4.18).contains(&t) => Mood::Blink,
+            Look::Matsuri if (2.36..2.53).contains(&t) => Mood::Blink,
+            Look::Helios if (1.98..2.13).contains(&t) => Mood::Blink,
+            Look::Flurry if (2.84..3.06).contains(&t) => Mood::Heart,
+            Look::Noir if (2.30..2.43).contains(&t) => Mood::Blink,
             _ => [Mood::Intro, Mood::Action, Mood::Finale][stage],
         }
     }
@@ -253,6 +320,35 @@ pub(super) fn movement(look: Look, u: f32) -> (f32, f32, f32) {
         ),
         Look::Maple => (0., -3. * pulse(0.45, 0.92), 0.06 * pulse(0.38, 0.9)),
         Look::Minto => (3. * wave(2.5), 4.5 * pulse(0.37, 0.55), -0.05 * wave(2.5)),
+        Look::Celadon => (-3.2 * wave(1.), 2.2 * wave(2.), -0.04 * pulse(0.28, 0.72)),
+        Look::Amber => (3.6 * wave(1.6), 5.8 * pulse(0.55, 0.81), 0.036 * wave(2.)),
+        Look::Aria => (3.2 * wave(2.5), 2.6 * wave(3.), 0.032 * wave(2.5)),
+        Look::Matsuri => (
+            -3.5 * pulse(0.2, 0.56),
+            5.4 * pulse(0.50, 0.79),
+            -0.065 * pulse(0.47, 1.),
+        ),
+        Look::Helios => (
+            -5. * pulse(0.13, 0.52),
+            3. * pulse(0.48, 0.62) - 2. * pulse(0.24, 0.48),
+            0.045 * wave(1.5),
+        ),
+        Look::Flurry => (
+            -2.5 * wave(1.),
+            -2. * pulse(0., 0.31) + 4. * pulse(0.48, 0.72),
+            -0.07 * pulse(0.56, 1.),
+        ),
+        Look::Rosin => (
+            3.5 * wave(2.5),
+            1.9 * wave(5.) - 2.5 * pulse(0.71, 0.93),
+            0.066 * wave(2.5),
+        ),
+        Look::Lumen => (-5. * pulse(0.52, 1.), 2.4 * wave(1.5), 0.052 * wave(1.)),
+        Look::Noir => (
+            -6. * pulse(0.24, 0.57),
+            6.4 * pulse(0.56, 0.76) - 3.8 * pulse(0.44, 0.56),
+            -0.074 * wave(2.),
+        ),
     };
     (x * fade, y * fade, tilt * fade)
 }
