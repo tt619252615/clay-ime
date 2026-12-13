@@ -1,7 +1,7 @@
 //! Desktop Taotao: a small mascot that lives on the desktop. She sits on a
 //! status plate (中/英 badge + what the input method is doing) and moves with
 //! it: a keyboard for continuous typing, a glint on picking a candidate,
-//! a smile and a check on output. She holds the Enter key while translating,
+//! two personal replies on output. She holds the Enter key while translating,
 //! waves when English lands and stretches after a long typing session.
 //! While nothing is being typed she has a life of her own:
 //! now and then a little action (wave, hop, sway, look around, think, hum,
@@ -11,11 +11,13 @@
 //! main.rs owns the window. Pixels are premultiplied BGRA.
 use super::protocol::{Activity, Nudge};
 use super::skin::{
-    wave_mix, Canvas, InputMode, Look, Mood, Motion, Palette, Reaction, TextRaster, Theme, CHIP_PX,
-    HINT_PX,
+    wave_mix, Canvas, Confirmation, InputMode, Look, Mood, Motion, Palette, Reaction, TextRaster,
+    Theme, CHIP_PX, HINT_PX,
 };
 use image::{imageops::FilterType, RgbaImage};
 use std::time::{Duration, Instant};
+#[path = "finish.rs"]
+mod finish;
 #[path = "gestures.rs"]
 pub(crate) mod gestures;
 use gestures::Gesture;
@@ -162,6 +164,7 @@ pub struct Pet {
     poked: Instant,
     /// Reactions to what the user does (bob, lean, hop, sparkles).
     motion: Motion,
+    finishes: finish::Turns,
     /// Keys in the current typing session.
     session: u32,
     /// Patted this many times in a row, and when last.
@@ -175,7 +178,7 @@ pub struct Pet {
     sprites: Vec<(Pose, u32, RgbaImage)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pose {
     Base(Mood),
     Extra(Gesture),
@@ -199,6 +202,7 @@ impl Pet {
             since: now,
             poked: now,
             motion: Motion::default(),
+            finishes: finish::Turns::default(),
             session: 0,
             pats: (0, now),
             reply: None,
@@ -230,6 +234,10 @@ impl Pet {
     pub fn set_look(&mut self, look: Look) {
         if self.look != look {
             self.look = look;
+            self.finishes = finish::Turns::default();
+            if self.motion.confirmation().is_some() {
+                self.motion = Motion::default();
+            }
             self.sprites.clear();
             self.idle_bag.clear();
             self.hover_step = 0;
@@ -347,7 +355,10 @@ impl Pet {
             Nudge::Key => Reaction::Key,
             Nudge::Erase => Reaction::Erase,
             Nudge::Pick => Reaction::Pick,
-            Nudge::Commit => Reaction::Commit,
+            Nudge::Commit => {
+                self.finishes.begin();
+                Reaction::Commit
+            }
         };
         if matches!(nudge, Nudge::Key | Nudge::Erase | Nudge::Pick) {
             self.session = self.session.saturating_add(1);
@@ -704,10 +715,11 @@ impl Pet {
             Some((Antic::Hum | Antic::Stretch | Antic::Nap, _)) => Mood::Blink,
             _ if self.motion.wincing() => Mood::Blink,
             None if self.motion.typing() && self.activity() == Activity::Typing => Mood::Typing,
-            None if self.activity() == Activity::Idle => self
-                .motion
-                .confirmation()
-                .map_or_else(|| self.resting_mood(), |(pose, _)| pose),
+            None if self.activity() == Activity::Idle
+                && self.motion.confirmation() == Some(Confirmation::HoldKeys) =>
+            {
+                Mood::Typing
+            }
             _ => self.resting_mood(),
         }
     }
@@ -822,6 +834,10 @@ impl Pet {
         let left = (r - width - self.p(inset)).round();
         [left, t + height * self.rest() - height, width, height]
     }
+    fn text_left(&self) -> f32 {
+        let (x, _, radius) = self.badge();
+        x + radius + self.p(7.)
+    }
     /// Right end of the status text: just left of her hands.
     fn text_right(&self) -> f32 {
         let [sl, _, sw, _] = self.sprite_box();
@@ -896,7 +912,39 @@ impl Pet {
         Some(self.sprites.len() - 1)
     }
 
+    fn output_reply(&self) -> Option<finish::Reply> {
+        if !self.animations
+            || self.collapsed
+            || self.activity() != Activity::Idle
+            || self.antic().is_some()
+        {
+            return None;
+        }
+        let Confirmation::Reply(elapsed) = self.motion.confirmation()? else {
+            return None;
+        };
+        self.finishes.sample(self.look, elapsed)
+    }
+
     pub fn paint(&mut self, raster: &mut dyn TextRaster) -> Canvas {
+        self.paint_frame(raster, self.output_reply())
+    }
+
+    /// Sample the actual desktop renderer for the offline pose catalogue.
+    #[allow(dead_code)]
+    pub fn preview_finish(
+        &mut self,
+        raster: &mut dyn TextRaster,
+        second: bool,
+        elapsed: f32,
+    ) -> Canvas {
+        use finish::Effect;
+        let effect = if second { Effect::Cheer } else { Effect::Story };
+        let reply = finish::Reply::at(self.look, effect, elapsed).expect("within the pose");
+        self.paint_frame(raster, Some(reply))
+    }
+
+    fn paint_frame(&mut self, raster: &mut dyn TextRaster, reply: Option<finish::Reply>) -> Canvas {
         // Bounded cache; cleared only here so indices stay valid while painting.
         if self.sprites.len() > 24 {
             self.sprites.clear();
@@ -907,12 +955,12 @@ impl Pet {
             self.paint_avatar(raster, &mut canvas);
         } else if self.look.portrait() {
             // The straight cut at the shoulders belongs behind the plate.
-            self.paint_sprite(&mut canvas);
+            self.paint_sprite(&mut canvas, reply);
             self.paint_plate(raster, &mut canvas);
             self.paint_bubble(raster, &mut canvas);
         } else {
             self.paint_plate(raster, &mut canvas);
-            self.paint_sprite(&mut canvas);
+            self.paint_sprite(&mut canvas, reply);
             self.paint_bubble(raster, &mut canvas);
         }
         canvas
@@ -1007,12 +1055,11 @@ impl Pet {
             );
         }
         let failed = self.activity() == Activity::Failed;
-        let text_left = badge.0 + badge.2 + self.p(7.0);
         raster.draw(
             canvas,
             &self.status(),
             [
-                text_left as i32,
+                self.text_left() as i32,
                 t as i32,
                 self.text_right() as i32,
                 b as i32,
@@ -1053,11 +1100,16 @@ impl Pet {
         }
     }
 
-    fn paint_sprite(&mut self, canvas: &mut Canvas) {
+    fn paint_sprite(&mut self, canvas: &mut Canvas, reply: Option<finish::Reply>) {
         let mood = self.frame_mood();
         let width = self.sprite_w();
         let wave = self
             .wave_amount()
+            .or_else(|| {
+                reply
+                    .filter(|r| r.pose == Pose::Base(Mood::Success))
+                    .map(|r| wave_mix(r.u * 0.75))
+            })
             .filter(|mix| *mix > 0.0 && self.look == Look::Classic);
         let wave_index = wave.and_then(|_| self.scaled(Pose::Base(Mood::SuccessWave), width));
         let extra = self.gesture().and_then(|(g, u)| {
@@ -1086,10 +1138,17 @@ impl Pet {
         } else {
             width
         };
-        let Some(index) = extra.or_else(|| self.scaled(Pose::Base(base), side)) else {
+        // Keep the current resting pose if the background decoder hasn't
+        // finished. Never substitute another character or block on I/O.
+        let response = reply.and_then(|r| self.scaled(r.pose, width).map(|i| (r, i)));
+        let Some(index) = response
+            .map(|(_, i)| i)
+            .or(extra)
+            .or_else(|| self.scaled(Pose::Base(base), side))
+        else {
             return;
         };
-        let [left, _, _, _] = self.sprite_box();
+        let [left, top, _, _] = self.sprite_box();
         let [_, plate_top, _, _] = self.plate();
         let image = &self.sprites[index].2;
         let (dx, dy, lean) = match self.antic() {
@@ -1098,6 +1157,13 @@ impl Pet {
             }
             Some((Antic::Gesture(g), t)) => g.movement(self.look, t / g.seconds(self.look)),
             _ => (0., 0., 0.),
+        };
+        let (dx, dy) = if let Some((reply, _)) = response {
+            self.finishes.mark_shown();
+            self.paint_confirmation(canvas, left, top, reply);
+            reply.offset()
+        } else {
+            (dx, dy)
         };
         let left = left + (width - image.width()) as f32 * 0.5 + self.p(dx);
         let bottom = if typing && self.look.portrait() {
@@ -1153,11 +1219,6 @@ impl Pet {
         let anchor_y = (st + self.p(10.0)).max(self.p(MARGIN + 6.0));
         let antic = self.antic();
         let translating = self.activity() == Activity::Translating;
-        if antic.is_none() && self.activity() == Activity::Idle {
-            if let Some((_, progress)) = self.motion.confirmation() {
-                self.paint_confirmation(canvas, sl, st, progress);
-            }
-        }
         if translating || matches!(antic, Some((Antic::Think, _))) {
             let (w, h) = (self.p(30.0), self.p(15.0));
             let rect = [
@@ -1979,6 +2040,7 @@ mod tests {
     }
     #[test]
     fn confirmation_stays_left_of_every_face_and_above_the_plate() {
+        use finish::{Effect, Reply};
         let mut pet = Pet::new(true, 7);
         for (look, key, _) in super::super::skin::LOOKS {
             pet.set_look(look);
@@ -1986,23 +2048,123 @@ mod tests {
                 pet.scale = scale;
                 let (w, h) = pet.size();
                 let [x, y, _, _] = pet.sprite_box();
-                for u in [0.1, 0.4, 0.8] {
-                    let mut canvas = Canvas::new(w, h);
-                    pet.paint_confirmation(&mut canvas, x, y, u);
+                let plate = pet.plate()[1];
+                for effect in [Effect::Story, Effect::Cheer] {
                     let mut painted = false;
-                    for (i, pixel) in canvas.pixels.chunks_exact(4).enumerate() {
-                        if pixel[3] > 0 {
-                            painted = true;
-                            let px = (i % w as usize) as f32;
-                            let py = (i / w as usize) as f32;
-                            assert!(px > 0. && px < x + pet.p(3.), "{key}");
-                            assert!(py > 0. && py < pet.plate()[1], "{key}");
+                    for step in 0..=21 {
+                        let Some(reply) = Reply::at(look, effect, step as f32 * 0.04) else {
+                            break;
+                        };
+                        let (dx, dy) = reply.offset();
+                        assert!(dx.abs() < 2.7 && dy.abs() < 2.4);
+                        let mut canvas = Canvas::new(w, h);
+                        pet.paint_confirmation(&mut canvas, x, y, reply);
+                        for (i, pixel) in canvas.pixels.chunks_exact(4).enumerate() {
+                            if pixel[3] > 0 {
+                                painted = true;
+                                let px = (i % w as usize) as f32;
+                                let py = (i / w as usize) as f32;
+                                assert!(px > 0. && px < x + pet.p(3.), "{key} {effect:?} x={px}");
+                                assert!(py > 0. && py < plate, "{key} {effect:?} y={py}");
+                            }
                         }
                     }
-                    assert!(painted, "{key}");
+                    assert!(painted, "{key} {effect:?}");
+                    assert!(Reply::at(look, effect, 0.88).is_none());
                 }
             }
         }
+    }
+    #[test]
+    fn every_look_uses_two_real_distinct_illustrations_on_output() {
+        use super::super::skin::{sprite, LOOKS};
+        use finish::{Effect, Reply};
+        let mut pet = Pet::new(true, 7);
+        let mut frames = std::collections::HashSet::new();
+        sprite(Mood::Success);
+        for (look, key, _) in LOOKS {
+            assert!(look == Look::Classic || look.load_sheet());
+            assert!(gestures::load(look));
+            pet.set_look(look);
+            for effect in [Effect::Story, Effect::Cheer] {
+                let reply = Reply::at(look, effect, 0.25).unwrap();
+                let image = match reply.pose {
+                    Pose::Base(m) => look.ready(m),
+                    Pose::Extra(g) => gestures::ready(look, g),
+                }
+                .unwrap();
+                assert!(frames.insert(image.as_raw()), "{key} {effect:?}");
+                for scale in [0.75, 1., 1.5, 2.25] {
+                    pet.scale = scale;
+                    let (w, h) = pet.size();
+                    // Idle text occupies four full-width characters. Reserve
+                    // another 4 DIPs before the nearest hair or prop.
+                    let text_end = pet.text_left()
+                        + pet.p(TEXT_PX).round() * pet.status().chars().count() as f32
+                        + pet.p(4.);
+                    assert!(text_end <= pet.text_right());
+                    for i in 0..10 {
+                        let mut reply = reply;
+                        reply.u = i as f32 / 10.;
+                        let mut canvas = Canvas::new(w, h);
+                        pet.paint_sprite(&mut canvas, Some(reply));
+                        assert!(pet.sprites.iter().any(|(pose, _, _)| *pose == reply.pose));
+                        for y in pet.plate()[1] as i32..h {
+                            let first = (y * w) as usize * 4;
+                            let last = first + text_end as usize * 4;
+                            assert!(
+                                canvas.pixels[first..last].iter().all(|b| *b == 0),
+                                "{key} {effect:?} at {scale}x"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(frames.len(), LOOKS.len() * 2);
+    }
+    #[test]
+    fn only_a_visible_reply_advances_the_pair_and_the_next_key_interrupts_it() {
+        use finish::Effect;
+        let mut pet = Pet::new(true, 3);
+        pet.set_look(Look::Aria);
+        assert!(Look::Aria.load_sheet() && gestures::load(Look::Aria));
+        let commit = |pet: &mut Pet| {
+            pet.set_activity(Activity::Idle);
+            pet.nudge(Nudge::Commit);
+            // Advance a commit from rest, without waiting for a timer.
+            pet.motion = Motion::default();
+            pet.motion.kick_at(
+                Reaction::Commit,
+                Instant::now() - Duration::from_millis(290),
+            );
+        };
+        commit(&mut pet);
+        assert_eq!(pet.output_reply().unwrap().effect, Effect::Story);
+        pet.set_collapsed(true);
+        assert!(pet.output_reply().is_none());
+        pet.set_collapsed(false);
+        for effect in [Effect::Story, Effect::Cheer, Effect::Story] {
+            commit(&mut pet);
+            let reply = pet.output_reply().unwrap();
+            assert_eq!(reply.effect, effect);
+            let (w, h) = pet.size();
+            let mut canvas = Canvas::new(w, h);
+            pet.paint_sprite(&mut canvas, Some(reply));
+            pet.paint_sprite(&mut canvas, Some(reply));
+            pet.set_activity(Activity::Typing);
+            pet.nudge(Nudge::Key);
+            assert!(pet.output_reply().is_none());
+        }
+        commit(&mut pet);
+        pet.play(Antic::Story);
+        assert!(pet.output_reply().is_none());
+        pet.set_look(Look::Celadon);
+        assert!(pet.output_reply().is_none());
+        commit(&mut pet);
+        assert_eq!(pet.output_reply().unwrap().effect, Effect::Story);
+        pet.set_activity(Activity::Translating);
+        assert!(pet.output_reply().is_none());
     }
     #[test]
     fn cancelling_and_quiet_mode_never_confirm_a_word() {

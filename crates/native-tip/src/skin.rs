@@ -283,7 +283,14 @@ pub enum Reaction {
 }
 /// How long one reaction can still move her, in seconds.
 const MOTION_SECONDS: f32 = 1.2;
-const CONFIRM_SECONDS: f32 = 0.72;
+/// The common clock only handles the hand-off from typing. The desktop
+/// renderer chooses the character's pose and the length of her reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Confirmation {
+    HoldKeys,
+    Pause,
+    Reply(f32),
+}
 const SPARKLE_SECONDS: f32 = 0.75;
 /// One sparkle, in DIPs relative to the anchor the caller chooses (her head).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -314,7 +321,7 @@ impl Motion {
     pub fn kick(&mut self, reaction: Reaction) {
         self.kick_at(reaction, Instant::now());
     }
-    fn kick_at(&mut self, reaction: Reaction, at: Instant) {
+    pub(crate) fn kick_at(&mut self, reaction: Reaction, at: Instant) {
         self.kicks
             .retain(|(t, _, _)| at.saturating_duration_since(*t).as_secs_f32() < MOTION_SECONDS);
         if self.kicks.len() >= 16 {
@@ -324,7 +331,7 @@ impl Motion {
         let finishing = self.confirmation_at(at);
         self.keyboard = match reaction {
             Reaction::Key | Reaction::Erase => {
-                held || matches!(finishing, Some((Mood::Typing, _)))
+                held || finishing == Some(Confirmation::HoldKeys)
                     || self.kicks.last().is_some_and(|(last, r, _)| {
                         matches!(r, Reaction::Key | Reaction::Erase)
                             && at.saturating_duration_since(*last).as_millis() <= 450
@@ -371,23 +378,24 @@ impl Motion {
     }
     // Commit only finishes a pose that was already on screen. A slow
     // confirmation from rest never brings the keyboard back.
-    fn confirmation_at(&self, now: Instant) -> Option<(Mood, f32)> {
+    fn confirmation_at(&self, now: Instant) -> Option<Confirmation> {
         let &(at, Reaction::Commit, _) = self.kicks.last()? else {
             return None;
         };
         let t = now.saturating_duration_since(at).as_secs_f32();
-        let smile = if self.keyboard { 0.32 } else { 0.12 };
-        let pose = if self.keyboard && t < smile {
-            Mood::Typing
-        } else if (smile..smile + 0.17).contains(&t) {
-            Mood::Blink
+        let settle = if self.keyboard { 0.32 } else { 0.12 };
+        if t >= MOTION_SECONDS {
+            None
+        } else if t >= settle {
+            Some(Confirmation::Reply(t - settle))
+        } else if self.keyboard {
+            Some(Confirmation::HoldKeys)
         } else {
-            Mood::Peek
-        };
-        (t < CONFIRM_SECONDS).then_some((pose, t / CONFIRM_SECONDS))
+            Some(Confirmation::Pause)
+        }
     }
     #[allow(dead_code)]
-    pub fn confirmation(&self) -> Option<(Mood, f32)> {
+    pub fn confirmation(&self) -> Option<Confirmation> {
         self.confirmation_at(Instant::now())
     }
     // Two keys under her hands and a short glow on the spacebar.
@@ -2832,20 +2840,20 @@ mod tests {
         motion.kick_at(Reaction::Key, start);
         motion.kick_at(Reaction::Key, at(100));
         motion.kick_at(Reaction::Commit, at(140));
-        let pose = |ms| motion.confirmation_at(at(ms)).map(|(m, _)| m);
-        assert_eq!(pose(140), Some(Mood::Typing));
-        assert_eq!(pose(455), Some(Mood::Typing));
-        assert_eq!(pose(510), Some(Mood::Blink));
-        assert_eq!(pose(680), Some(Mood::Peek));
-        assert_eq!(pose(900), None);
+        use Confirmation::{HoldKeys, Pause, Reply};
+        let phase = |ms| motion.confirmation_at(at(ms));
+        assert_eq!(phase(140), Some(HoldKeys));
+        assert_eq!(phase(455), Some(HoldKeys));
+        assert!(matches!(phase(510), Some(Reply(t)) if (t-0.05).abs()<0.001));
+        assert_eq!(phase(1341), None);
         motion.kick_at(Reaction::Key, at(300));
         assert!(motion.typing_at(at(300)));
         assert_eq!(motion.confirmation_at(at(300)), None);
         // After a long pause the keyboard must not reappear.
         motion.kick_at(Reaction::Commit, at(1200));
-        assert_eq!(motion.confirmation_at(at(1200)).unwrap().0, Mood::Peek);
-        assert_eq!(motion.confirmation_at(at(1400)).unwrap().0, Mood::Blink);
-        assert_eq!(motion.confirmation_at(at(1800)).unwrap().0, Mood::Peek);
+        assert_eq!(motion.confirmation_at(at(1200)), Some(Pause));
+        assert!(matches!(motion.confirmation_at(at(1400)), Some(Reply(t)) if (t-0.08).abs()<0.001));
+        assert_eq!(motion.confirmation_at(at(2401)), None);
     }
     #[test]
     fn pointer_selection_holds_the_keyboard_and_draft_width_until_hide() {

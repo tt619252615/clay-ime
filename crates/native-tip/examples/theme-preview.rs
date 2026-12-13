@@ -64,13 +64,15 @@ fn animate(path: &str, cast: &[Look], show: Show) -> image::ImageResult<()> {
             if look == Look::Classic {
                 skin::sprite(Mood::Peek);
                 skin::sprite(Mood::Blink);
+                skin::sprite(Mood::Success);
+                skin::sprite(Mood::SuccessWave);
             } else {
                 assert!(look.load_sheet());
             }
             if show == Show::Confirm {
                 assert!(look.load_keyboard());
             }
-            if show == Show::Reactions {
+            if matches!(show, Show::Reactions | Show::Confirm) {
                 assert!(gestures::load(look));
             }
             pet.set_look(look);
@@ -93,7 +95,7 @@ fn animate(path: &str, cast: &[Look], show: Show) -> image::ImageResult<()> {
     let mut frames = Vec::new();
     let start = Instant::now();
     let (delay, frame_count) = match (show, story) {
-        (Show::Confirm, _) => (50, 92),
+        (Show::Confirm, _) => (50, 112),
         (_, true) => (90, 90),
         (_, false) => (50, 76),
     };
@@ -104,12 +106,12 @@ fn animate(path: &str, cast: &[Look], show: Show) -> image::ImageResult<()> {
                 match (show, i) {
                     // Select into the draft, commit, then type through a
                     // direct commit and pause before confirming from rest.
-                    (Show::Confirm, 4 | 8 | 11 | 36 | 39 | 46 | 49) => {
+                    (Show::Confirm, 4 | 8 | 11 | 49 | 52 | 59 | 62) => {
                         pet.set_activity(Activity::Typing);
                         pet.nudge(Nudge::Key);
                     }
-                    (Show::Confirm, 15 | 53) => pet.nudge(Nudge::Pick),
-                    (Show::Confirm, 21 | 43 | 72) => {
+                    (Show::Confirm, 15 | 66) => pet.nudge(Nudge::Pick),
+                    (Show::Confirm, 21 | 56 | 86) => {
                         pet.set_activity(Activity::Idle);
                         pet.nudge(Nudge::Commit);
                     }
@@ -434,6 +436,69 @@ fn themes(path: &str, portraits: bool) -> image::ImageResult<()> {
     sheet.save(path)
 }
 
+// One pair of representative desktop frames per character, including the
+// same prop placement and plate occlusion as the live mascot.
+fn finishes(path: &str, portraits: bool) -> image::ImageResult<()> {
+    const H: u32 = 222;
+    let cast: Vec<_> = LOOKS
+        .into_iter()
+        .filter(|(look, _, _)| look.portrait() == portraits)
+        .collect();
+    let mut sheet = RgbaImage::new(848, H * cast.len() as u32);
+    skin::sprite(Mood::Peek);
+    skin::sprite(Mood::Success);
+    skin::sprite(Mood::SuccessWave);
+    for (i, (look, _, name)) in cast.into_iter().enumerate() {
+        assert!(look == Look::Classic || look.load_sheet());
+        assert!(gestures::load(look));
+        let dark = i % 2 == 1;
+        let mut row = RgbaImage::from_pixel(848, H, if dark { INK_BG } else { PAPER_BG });
+        let mut pet = pet::Pet::new(true, 7);
+        pet.scale = 1.5;
+        pet.set_look(look);
+        pet.theme = Theme::Character { dark };
+        let mut label = Canvas::new(200, 80);
+        let (brand, role) = name.split_once(" · ").unwrap_or((name, ""));
+        let colors = pet.theme.palette(look);
+        Gdi.draw(
+            &mut label,
+            brand,
+            [0, 0, 200, 40],
+            24,
+            colors.ink,
+            true,
+            false,
+        );
+        Gdi.draw(
+            &mut label,
+            role,
+            [0, 42, 200, 78],
+            18,
+            colors.accent,
+            false,
+            false,
+        );
+        place(&mut row, label, 30, 154);
+        for (second, x) in [(false, 225), (true, 539)] {
+            let t = match (look, second) {
+                (Look::Matsuri, false) => 0.54,
+                (Look::Helios, false) => 0.285,
+                (Look::Noir | Look::Amber | Look::Classic, false) => 0.51,
+                (Look::Lyra, true) => 0.28,
+                _ => 0.37,
+            };
+            place(
+                &mut row,
+                pet.preview_finish(&mut Gdi, second, t),
+                x,
+                H as i64 - 12,
+            );
+        }
+        overlay(&mut sheet, &row, 0, i as i64 * H as i64);
+    }
+    sheet.save(path)
+}
+
 // A scripted draft, never a real user's keys or input. Exercise both
 // renderers together, including the pause after a pick and a correction.
 fn typing(path: &str) -> image::ImageResult<()> {
@@ -449,7 +514,7 @@ fn typing(path: &str) -> image::ImageResult<()> {
         280,
     );
     let mut actors = [Look::Gpt, Look::Aria].map(|look| {
-        assert!(look.load_sheet() && look.load_keyboard());
+        assert!(look.load_sheet() && look.load_keyboard() && gestures::load(look));
         let theme = Theme::Character {
             dark: look == Look::Aria,
         };
@@ -543,7 +608,8 @@ fn main() -> image::ImageResult<()> {
             "story-cast" => return expressions(&path, &LOOKS[20..], Gallery::Portraits),
             "desk" => return expressions(&path, &LOOKS[20..], Gallery::Desk),
             "desk-classics" => return expressions(&path, &LOOKS[..20], Gallery::Desk),
-            "confirm" => return animate(&path, &[Look::Classic, Look::Gpt, Look::Claude, Look::Tide, Look::Celadon, Look::Aria], Show::Confirm),
+            "finish-dolls" | "finish-portraits" => return finishes(&path, group == "finish-portraits"),
+            "confirm" => return animate(&path, &[Look::Classic, Look::Cat, Look::Grok, Look::Helios, Look::Celadon, Look::Aria], Show::Confirm),
             "voyage" => return animate(&path, &[Look::Celadon,Look::Amber,Look::Aria], Show::Story),
             "stories" => {
                 let cast: Vec<_> = LOOKS[20..26].iter().map(|entry| entry.0).collect();
@@ -593,7 +659,7 @@ fn main() -> image::ImageResult<()> {
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast, stories, voyage, linked, theme-dolls, theme-portraits, desk, desk-classics, typing or confirm"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast, stories, voyage, linked, theme-dolls, theme-portraits, desk, desk-classics, typing, finish-dolls, finish-portraits or confirm"),
         };
         return gallery(&path, group);
     }

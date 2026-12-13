@@ -60,28 +60,43 @@ impl Stage<'_> {
 }
 
 impl Pet {
-    // Anchor the check to the resting box. Its position stays independent
-    // of head size as she puts the keyboard away and smiles.
-    pub(super) fn paint_confirmation(&self, canvas: &mut Canvas, left: f32, top: f32, u: f32) {
-        let c = self.palette();
-        let enter = 1. - (1. - u * 4.).max(0.).powi(3);
-        let mut s = Stage {
+    // Use the small space left of the character. Short replies play a
+    // detail of her props at desk scale, without triggering an idle action.
+    pub(super) fn paint_confirmation(
+        &self,
+        canvas: &mut Canvas,
+        left: f32,
+        top: f32,
+        reply: super::finish::Reply,
+    ) {
+        use super::finish::Effect;
+        let u = reply.u;
+        let mut stage = Stage {
             canvas,
-            origin: (left - self.p(10.), top + self.p(18. - 4. * enter - 3. * u)),
-            scale: self.scale,
-            alpha: (u * 7.).min(1.) * ((1. - u) * 4.).min(1.),
+            origin: (left - self.p(6.), top + self.p(6.)),
+            scale: self.scale * 0.66,
+            alpha: (u * 7.).min(1.) * ((1. - u) * 5.).min(1.),
         };
-        // A thought bubble with a hand-drawn, two-stroke check.
-        s.dot(10., 8., 1.5, c.accent);
-        s.dot(0., 0., 10., c.paper);
-        s.ring(0., 0., 9.4, c.accent);
-        let a = ((u - 0.08) * 7.).clamp(0., 1.);
-        let b = ((u - 0.22) * 5.5).clamp(0., 1.);
-        if a > 0. {
-            s.stroke((-4.5, 0.), (-4.5 + 3.2 * a, 3. * a), 2.1, c.accent);
-        }
-        if b > 0. {
-            s.stroke((-1.3, 3.), (-1.3 + 5.8 * b, 3. - 6.5 * b), 2.1, c.accent);
+        // Choose the part of the longer routine that fits a single beat.
+        let (start, end) = match (reply.effect, self.look) {
+            (Effect::Story, Look::Classic) => (0.28, 0.9),
+            (Effect::Story, Look::Maple) => (0.47, 0.96),
+            (Effect::Story, Look::DeepSeek) => (0.32, 0.90),
+            (Effect::Story, Look::Matsuri) => (0.28, 0.98),
+            (Effect::Story, Look::Gpt | Look::Tide) => (0.2, 0.85),
+            (Effect::Story, Look::Dj | Look::Qwen | Look::Kite) => (0.21, 0.58),
+            (Effect::Story, Look::Peach | Look::Panda | Look::Aria | Look::Rosin) => (0.22, 0.73),
+            (
+                Effect::Cheer,
+                Look::Peach | Look::Dj | Look::Flurry | Look::Rosin | Look::DeepSeek | Look::Tide,
+            ) => (0.12, 0.65),
+            (Effect::Cheer, Look::Aria | Look::Matsuri | Look::Noir) => (0.12, 0.76),
+            _ => (0., 1.),
+        };
+        let phase = start + (end - start) * u;
+        match reply.effect {
+            Effect::Story => self.paint_story_props(&mut stage, phase),
+            Effect::Cheer => self.paint_cheer(&mut stage, phase),
         }
     }
 
@@ -227,7 +242,7 @@ impl Pet {
                         s.canvas,
                         x,
                         y,
-                        self.p(14.),
+                        s.scale * 14.,
                         [MINT, PINK, GOLD][i],
                         s.alpha * (PI * t).sin(),
                     );
@@ -236,7 +251,7 @@ impl Pet {
             Look::Cake => {
                 // Rotate sugar pearls around a candy heart.
                 let (x, y) = s.at(-26., 12.);
-                self.heart(s.canvas, x, y, self.p(8. + rise * 2.), s.alpha);
+                self.heart(s.canvas, x, y, s.scale * (8. + rise * 2.), s.alpha);
                 for i in 0..8 {
                     let b = a + i as f32 * TAU / 8.;
                     s.dot(
@@ -374,7 +389,7 @@ impl Pet {
                         s.canvas,
                         x,
                         y,
-                        self.p(4. + 2. * (a - TAU * t).sin()),
+                        s.scale * (4. + 2. * (a - TAU * t).sin()),
                         s.alpha,
                     );
                 }
@@ -514,6 +529,9 @@ impl Pet {
         };
         // On hover, show a brief detail from the middle of the routine.
         let u = if touch { 0.32 + 0.43 * u } else { u };
+        self.paint_story_props(&mut s, u);
+    }
+    fn paint_story_props(&self, s: &mut Stage, u: f32) {
         let part = |start: f32, duration: f32| ((u - start) / duration).clamp(0., 1.);
         let a = TAU * u;
         let ink = self.palette().ink;
@@ -527,7 +545,7 @@ impl Pet {
                 }
                 s.stroke((-48., 31.), (-24., 31.), 2., ink);
                 let (x, y) = s.at(-36. + 4. * a.sin(), 18. - 22. * lift);
-                self.heart(s.canvas, x, y, self.p(7. * lift), s.alpha);
+                self.heart(s.canvas, x, y, s.scale * 7. * lift, s.alpha);
             }
             Look::Cat => {
                 let x = -62. + 47. * (PI * u).sin();
@@ -887,7 +905,7 @@ impl Pet {
                 }
                 let t = part(0.4, 0.58);
                 let (hx, hy) = s.at(x, y - 27. * t);
-                self.heart(s.canvas, hx, hy, self.p(3. + 4. * t), s.alpha);
+                self.heart(s.canvas, hx, hy, s.scale * (3. + 4. * t), s.alpha);
             }
             Look::Rosin => {
                 // Let the notes travel along the staff while the bow moves.
@@ -902,7 +920,7 @@ impl Pet {
                         s.canvas,
                         x,
                         y,
-                        self.p(13.),
+                        s.scale * 13.,
                         if i == 1 { GOLD } else { CORAL },
                         s.alpha * (PI * t).sin(),
                     );
@@ -933,7 +951,7 @@ impl Pet {
                         s.stroke((x - w, y + d * 13.), (x + w, y + d * 13.), 2., VIOLET);
                     }
                     let (x, y) = s.at(x, y);
-                    self.heart(s.canvas, x, y, self.p(0.52 * w), s.alpha);
+                    self.heart(s.canvas, x, y, s.scale * 0.52 * w, s.alpha);
                 } else {
                     let color = [69, 48, 99];
                     s.dot(x, y, 12., VIOLET);

@@ -14,7 +14,8 @@
 
 **打字与互动**
 - 连续输入时保持敲键姿势，键帽交替亮起。降低单次按键的位移，取消打字时反复左右倾斜、拉伸和选词后突然比心。[模拟输入动图](../assets/previews/looks-typing.gif)
-- 选词时轻亮空格键，鼠标移入候选区不再打断敲键。候选行收起时保持草稿宽度。上屏后桌面角色短暂停手、微笑并显示小对勾，连续输入可以打断这个动作。[六款形象的上屏对照](../assets/previews/looks-confirm.gif)
+- 选词时轻亮空格键，鼠标移入候选区不再打断敲键。候选行收起时保持草稿宽度。
+- 中文上屏后，29 款桌面角色各有两种回应，动作、道具和节奏随角色变化。快速续打时沿用敲键姿势，跳过的动作留到下次播放。[六人动图](../assets/previews/looks-confirm.gif) · [玩偶动作](../assets/previews/looks-finish-dolls.png) · [二次元角色动作](../assets/previews/looks-finish-portraits.png)
 - 每款形象新增敲键、休息和鼓励姿势，共 87 张。待机与「和陶陶互动」菜单均可看到。[原有 20 款形象](../assets/previews/looks-desk-classics.png) · [九位新角色](../assets/previews/looks-desk.png)
 
 ## [0.3.4](https://github.com/tt619252615/clay-ime/releases/tag/v0.3.4)
