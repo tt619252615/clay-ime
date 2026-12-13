@@ -2,6 +2,8 @@
 //! mascot animation. No Win32 in this file: the window (candidate_ui.rs) supplies
 //! a GDI `TextRaster`, and the same paint path can be rendered off-Windows for
 //! visual review. Pixels are premultiplied BGRA.
+#[path = "character_colors.rs"]
+mod character_colors;
 #[path = "looks.rs"]
 mod looks;
 use image::{imageops::FilterType, RgbaImage};
@@ -99,20 +101,23 @@ pub enum Theme {
     Dark,
     Paper,
     Ink,
+    Character { dark: bool },
 }
 
 impl Theme {
-    pub fn palette(self) -> &'static Palette {
+    pub fn palette(self, look: Look) -> &'static Palette {
         match self {
             Self::Light => &LIGHT,
             Self::Dark => &DARK,
             Self::Paper => &PAPER,
             Self::Ink => &INK,
+            Self::Character { dark } => character_colors::palette(look, dark),
         }
     }
 
-    pub fn stationery(self) -> bool {
+    fn stationery(self, look: Look) -> bool {
         matches!(self, Self::Paper | Self::Ink)
+            || (matches!(self, Self::Character { .. }) && look != Look::Classic)
     }
 }
 
@@ -1047,6 +1052,7 @@ impl Skin {
         if self.look != look {
             self.look = look;
             self.sprites.clear();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
     /// React to what the user just did (no-op with animations off).
@@ -1059,7 +1065,7 @@ impl Skin {
         self.selection.is_none() && (self.mood != Mood::Peek || self.mode_hint)
     }
     fn palette(&self) -> &'static Palette {
-        self.theme.palette()
+        self.theme.palette(self.look)
     }
     fn selection_pending(&self) -> bool {
         self.selection.as_ref().is_some_and(SelectionView::pending)
@@ -1563,7 +1569,7 @@ impl Skin {
             return canvas;
         }
         let translate = self.input_mode == InputMode::Translate;
-        let solid = self.theme.stationery() && self.input_mode == InputMode::Chinese;
+        let solid = self.theme.stationery(self.look) && self.input_mode == InputMode::Chinese;
         canvas.round(
             g.chip,
             p(6.0),
@@ -1758,14 +1764,14 @@ impl Skin {
         for (index, cell) in g.cells.iter().enumerate() {
             let selected = index == highlighted;
             let label_left = cell.left + p(CELL_PAD);
-            let number_left = if self.theme.stationery() {
+            let number_left = if self.theme.stationery(self.look) {
                 (label_left - p(1.5)).round()
             } else {
                 label_left
             };
             // Keep the key number anchored to its text as the wider wash
             // slides underneath. No change to measurement or hit boxes.
-            let keycap = self.theme.stationery() && selected;
+            let keycap = self.theme.stationery(self.look) && selected;
             if keycap {
                 let mid = (g.row2.0 + g.row2.1) * 0.5;
                 canvas.round(
@@ -2013,7 +2019,7 @@ impl Skin {
                 // Sparkles by her head, on the side facing the candidates.
                 let head_x = left + image.width() as f32 * 0.22;
                 let head_y = bottom - image.height() as f32 * 0.78;
-                if self.mood == Mood::Thinking && self.theme.stationery() {
+                if self.mood == Mood::Thinking && self.theme.stationery(self.look) {
                     // A quiet travelling ellipsis in the empty space above
                     // the card, clear of both the title and the mascot.
                     for i in 0..3 {
@@ -2337,7 +2343,7 @@ mod tests {
         }
     }
     #[test]
-    fn paper_and_ink_keep_small_labels_legible() {
+    fn stationery_and_character_palettes_keep_small_labels_legible() {
         fn luminance(rgb: [u8; 3]) -> f32 {
             let [r, g, b] = rgb.map(|v| {
                 let x = f32::from(v) / 255.0;
@@ -2349,13 +2355,18 @@ mod tests {
             });
             0.2126 * r + 0.7152 * g + 0.0722 * b
         }
-        for c in [PAPER, INK] {
+        let characters = LOOKS.into_iter().skip(1).flat_map(|(look, _, _)| {
+            [false, true].map(move |dark| *Theme::Character { dark }.palette(look))
+        });
+        for c in [PAPER, INK].into_iter().chain(characters) {
             for (a, b) in [
                 (c.paper, c.accent),
                 (c.ink_faint, c.paper),
                 (c.ink_faint, c.hover),
                 (c.ink_faint, c.pill),
                 (c.accent, c.chip_tr),
+                (c.ink, c.pill),
+                (c.ink_soft, c.pill),
                 (c.ink_soft, c.chip_zh),
                 (c.notice, c.paper),
             ] {
@@ -2364,6 +2375,36 @@ mod tests {
                     (x.max(y) + 0.05) / (x.min(y) + 0.05) >= 4.5,
                     "{a:?} on {b:?}"
                 );
+            }
+        }
+    }
+    #[test]
+    fn character_colors_update_with_hidden_sprites_and_fixed_themes_stay_fixed() {
+        for scenario in ["candidate", "translate", "selection", "thinking"] {
+            let mut strip = preview_skin(scenario, 1.0);
+            strip.prefs.mascot = false;
+            for dark in [false, true] {
+                strip.theme = Theme::Character { dark };
+                strip.layout(&mut Mono, 1920);
+                let mut accents = std::collections::HashSet::new();
+                let mut previous = Vec::new();
+                for (look, key, _) in LOOKS {
+                    strip.set_look(look);
+                    assert!(accents.insert(strip.palette().accent), "{key}");
+                    let pixels = strip.paint(&mut Mono).pixels;
+                    assert!(pixels != previous, "{scenario} {key}");
+                    assert!(strip.sprites.is_empty());
+                    previous = pixels;
+                }
+            }
+            for fixed in [Theme::Light, Theme::Dark, Theme::Paper, Theme::Ink] {
+                strip.theme = fixed;
+                strip.layout(&mut Mono, 1920);
+                let initial = strip.paint(&mut Mono).pixels;
+                strip.set_look(Look::Flurry);
+                assert!(strip.paint(&mut Mono).pixels == initial);
+                strip.set_look(Look::Matsuri);
+                assert!(strip.paint(&mut Mono).pixels == initial);
             }
         }
     }

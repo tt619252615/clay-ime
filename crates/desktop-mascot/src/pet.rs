@@ -209,7 +209,7 @@ impl Pet {
         }
     }
     fn palette(&self) -> &'static Palette {
-        self.theme.palette()
+        self.theme.palette(self.look)
     }
     fn p(&self, value: f32) -> f32 {
         value * self.scale

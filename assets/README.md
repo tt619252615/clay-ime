@@ -53,7 +53,7 @@
 在 Windows 仓库根目录可重建预览。对照图使用待机帧和候选条示例，三连动作图与 GIF 使用桌面陶陶的绘制代码。
 
 ```powershell
-foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions', 'story-cast') {
+foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions', 'story-cast', 'linked') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.png" $group
 }
 foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions', 'stories') {

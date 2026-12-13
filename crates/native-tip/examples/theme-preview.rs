@@ -140,7 +140,7 @@ fn gallery(path: &str, looks: &[(Look, &str, &str)]) -> image::ImageResult<()> {
             name,
             [35, 16, 315, 78],
             41,
-            theme.palette().ink,
+            theme.palette(look).ink,
             true,
             false,
         );
@@ -149,7 +149,7 @@ fn gallery(path: &str, looks: &[(Look, &str, &str)]) -> image::ImageResult<()> {
             title,
             [36, 78, 315, 140],
             28,
-            theme.palette().accent,
+            theme.palette(look).accent,
             false,
             false,
         );
@@ -178,7 +178,7 @@ fn pairs(path: &str) -> image::ImageResult<()> {
             &format!("{}  ·  {}", anime.2, doll.2.split_once(" · ").unwrap().1),
             [0, 8, 400, 70],
             22,
-            theme.palette().ink,
+            theme.palette(anime.0).ink,
             true,
             true,
         );
@@ -237,7 +237,7 @@ fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> imag
             label,
             [4, 6, 416, 40],
             21,
-            theme.palette().ink,
+            theme.palette(look).ink,
             true,
             true,
         );
@@ -259,7 +259,7 @@ fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> imag
                 name,
                 [x, 174, x + 140, 210],
                 17,
-                theme.palette().accent,
+                theme.palette(look).accent,
                 false,
                 true,
             );
@@ -277,10 +277,63 @@ fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> imag
     sheet.save(path)
 }
 
+// Draw exactly the same palette on a composition and the desktop plate.
+fn linked(path: &str) -> image::ImageResult<()> {
+    const W: u32 = 652;
+    const H: u32 = 222;
+    let mut sheet = RgbaImage::new(2 * W, 3 * H);
+    for (i, look) in [
+        Look::Matsuri,
+        Look::Flurry,
+        Look::Noir,
+        Look::Helios,
+        Look::Lumen,
+        Look::Rosin,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dark = (i % 2 + i / 2) % 2 == 1;
+        let theme = Theme::Character { dark };
+        assert!(look.load_sheet());
+        let mut sample = RgbaImage::from_pixel(W, H, if dark { INK_BG } else { PAPER_BG });
+        let mut strip = skin::preview_skin("candidate", 1.);
+        strip.theme = theme;
+        strip.set_look(look);
+        let (width, _) = strip.layout(&mut Gdi, 396);
+        let mut mascot = pet::Pet::new(false, 1);
+        mascot.set_look(look);
+        mascot.theme = theme;
+        mascot.scale = 1.2;
+        let plate = mascot.paint(&mut Gdi);
+        let gap = (W as i32 - width - plate.width) / 3;
+        place(
+            &mut sample,
+            strip.paint(&mut Gdi),
+            gap.into(),
+            i64::from(H) - 16,
+        );
+        place(
+            &mut sample,
+            plate,
+            (gap * 2 + width).into(),
+            i64::from(H) - 16,
+        );
+        overlay(
+            &mut sheet,
+            &sample,
+            (i % 2) as i64 * i64::from(W),
+            (i / 2) as i64 * i64::from(H),
+        );
+    }
+    sheet.save(path)
+}
+
 fn main() -> image::ImageResult<()> {
     let path = std::env::args().nth(1).expect("output PNG or GIF path");
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
+            "linked" => return linked(&path),
             "expressions" => return expressions(&path, &LOOKS[..20], false),
             "story-cast" => return expressions(&path, &LOOKS[20..], true),
             "stories" => {

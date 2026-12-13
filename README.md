@@ -36,7 +36,7 @@
 - **选中翻译**：选中文字按 Ctrl+Alt+T，本机翻译后 Enter 替换、Ctrl+C 复制。
 - **只用本机模型**：通过 `127.0.0.1` 上的 Ollama 翻译；普通中文、英文输入从不调用模型。
 - **热更新**：已启用加载器的普通应用会在输入空闲时检查新版本。首次启用后请重开已打开的应用。管理员应用使用加载器所在包的版本。
-- **桌面陶陶** 会显示中/英和输入状态，打字时跟着动。右键可调大小、切换[素纸与墨夜主题](docs/GUIDE.md#选择主题)，也可以让她[比心或吹泡泡](assets/previews/paper-ink-actions.gif)。
+- **桌面陶陶** 会显示中/英和输入状态。默认情况下，[候选条、翻译卡片和桌面状态条随角色换色](assets/previews/looks-linked.png)，明暗跟随 Windows。右键可调大小、[固定主题](docs/GUIDE.md#选择主题)，也可以让她[比心或吹泡泡](assets/previews/paper-ink-actions.gif)。
 - **[陶陶形象](docs/GUIDE.md#选择陶陶形象)** 可在 12 位二次元女生与 14 款陶陶玩偶之间切换。长按后松开看[星航少女倒数升空、小画师画向日葵](assets/previews/looks-chibi.gif)。拖动松手、反复摸头和连拍四下还能看到[各自的小表情和动作](assets/previews/looks-reactions.gif)。
 
 ## 快速开始

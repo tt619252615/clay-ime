@@ -132,6 +132,25 @@ fn write_value(name: &str, value: u32) {
     }
 }
 
+/// Notify only Clay's candidate windows, and only after a menu selection.
+/// A suspended app must never block the desktop mascot.
+unsafe fn change_appearance(app: &mut App, name: &str, id: usize) {
+    write_value(name, id as u32);
+    app.theme_checked = None;
+    paint(app, true);
+    let class = wide(theme::CANDIDATE_CLASS);
+    let mut hwnd = std::ptr::null_mut();
+    loop {
+        hwnd = FindWindowExW(std::ptr::null_mut(), hwnd, class.as_ptr(), std::ptr::null());
+        if hwnd.is_null() {
+            break;
+        }
+        if IsWindowVisible(hwnd) != 0 {
+            PostMessageW(hwnd, theme::WM_CLAY_APPEARANCE, 0, 0);
+        }
+    }
+}
+
 struct Press {
     since: Instant,
     hit: PetHit,
@@ -791,9 +810,7 @@ unsafe fn menu(app: &mut App) {
             paint(app, true);
         }
         id if (MENU_LOOK..=MENU_LOOK + skin::LOOKS.len()).contains(&id) => {
-            write_value(theme::LOOK_VALUE, (id - MENU_LOOK) as u32);
-            app.theme_checked = None;
-            paint(app, true);
+            change_appearance(app, theme::LOOK_VALUE, id - MENU_LOOK);
         }
         id if (MENU_PLAY..MENU_PLAY + tricks.len()).contains(&id) => {
             app.pet.play(tricks[id - MENU_PLAY].0);
@@ -809,9 +826,7 @@ unsafe fn menu(app: &mut App) {
             .iter()
             .any(|c| MENU_THEME + c.0 as usize == id) =>
         {
-            write_value(theme::THEME_VALUE, (id - MENU_THEME) as u32);
-            app.theme_checked = None;
-            paint(app, true);
+            change_appearance(app, theme::THEME_VALUE, id - MENU_THEME);
         }
         MENU_EXIT => {
             DestroyWindow(app.hwnd);

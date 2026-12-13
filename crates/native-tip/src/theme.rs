@@ -10,6 +10,9 @@ use windows_sys::Win32::System::Registry::*;
 pub const STATE_KEY: &str = "Software\\ClayIME\\DesktopMascot";
 pub const THEME_VALUE: &str = "Theme";
 pub const LOOK_VALUE: &str = "MascotLook";
+pub const CANDIDATE_CLASS: &str = "TaotaoNativeCandidateV3";
+/// A menu change carries no settings or text. Each window re-reads its preferences.
+pub const WM_CLAY_APPEARANCE: u32 = 0x8000 + 0x32;
 
 fn resolve_look(id: Option<u32>, setting: Option<&str>) -> Look {
     LOOKS
@@ -26,8 +29,9 @@ pub fn current_look() -> Look {
     )
 }
 // Persisted ids. Zero returns control to the process's settings.json.
-pub const CHOICES: [(u32, &str, Option<&str>); 4] = [
+pub const CHOICES: [(u32, &str, Option<&str>); 5] = [
     (0, "使用配置文件（默认）", None),
+    (4, "跟随形象（明暗随系统）", Some("auto")),
     (1, "素纸", Some("paper")),
     (2, "墨夜", Some("ink")),
     (3, "素纸 / 墨夜（跟随系统）", Some("clay")),
@@ -74,13 +78,7 @@ fn resolve(name: Option<&str>, dark: impl FnOnce() -> bool) -> Theme {
                 Theme::Paper
             }
         }
-        _ => {
-            if dark() {
-                Theme::Dark
-            } else {
-                Theme::Light
-            }
-        }
+        _ => Theme::Character { dark: dark() },
     }
 }
 
@@ -128,12 +126,12 @@ mod tests {
             assert_eq!(choice(id), CHOICES[0]);
             assert_eq!(choice(id).2, None);
         }
-        for (id, value) in [(1, "paper"), (2, "ink"), (3, "clay")] {
+        for (id, value) in [(1, "paper"), (2, "ink"), (3, "clay"), (4, "auto")] {
             assert_eq!(choice(Some(id)).2, Some(value));
         }
     }
     #[test]
-    fn fixed_themes_skip_windows_and_auto_preserves_the_original_pair() {
+    fn fixed_themes_skip_windows_and_auto_follows_the_look() {
         for (name, expected) in [
             ("paper", Theme::Paper),
             ("ink", Theme::Ink),
@@ -143,8 +141,12 @@ mod tests {
             assert_eq!(resolve(Some(name), || panic!()), expected);
         }
         for name in [None, Some("auto"), Some("unknown")] {
-            assert_eq!(resolve(name, || false), Theme::Light);
-            assert_eq!(resolve(name, || true), Theme::Dark);
+            for dark in [false, true] {
+                let theme = resolve(name, || dark);
+                let classic = if dark { Theme::Dark } else { Theme::Light };
+                assert_eq!(theme.palette(Look::Classic), classic.palette(Look::Classic));
+                assert_ne!(theme.palette(Look::Tide), theme.palette(Look::Rosin));
+            }
         }
         assert_eq!(resolve(Some("clay"), || false), Theme::Paper);
         assert_eq!(resolve(Some("clay"), || true), Theme::Ink);
