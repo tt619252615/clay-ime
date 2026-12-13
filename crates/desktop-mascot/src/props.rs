@@ -44,19 +44,8 @@ impl Stage<'_> {
     fn stroke(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: Color) {
         let (x, y) = self.at(a.0, a.1);
         let (ex, ey) = self.at(b.0, b.1);
-        let (dx, dy) = (ex - x, ey - y);
-        let len2 = (dx * dx + dy * dy).max(0.001);
-        let r = 0.5 * (width * self.scale + 1.);
-        for j in (y.min(ey) - r).floor() as i32..(y.max(ey) + r).ceil() as i32 {
-            for i in (x.min(ex) - r).floor() as i32..(x.max(ex) + r).ceil() as i32 {
-                let (px, py) = (i as f32 + 0.5 - x, j as f32 + 0.5 - y);
-                let t = ((px * dx + py * dy) / len2).clamp(0., 1.);
-                let d = (px - t * dx).hypot(py - t * dy);
-                if d < r {
-                    self.canvas.over(i, j, color, self.alpha * (r - d).min(1.));
-                }
-            }
-        }
+        self.canvas
+            .stroke((x, y), (ex, ey), width * self.scale, color, self.alpha);
     }
     fn sprout(&mut self, x: f32, y: f32, angle: f32, color: Color) {
         let (a, b) = angle.sin_cos();
@@ -71,6 +60,31 @@ impl Stage<'_> {
 }
 
 impl Pet {
+    // Anchor the check to the resting box. Its position stays independent
+    // of head size as she puts the keyboard away and smiles.
+    pub(super) fn paint_confirmation(&self, canvas: &mut Canvas, left: f32, top: f32, u: f32) {
+        let c = self.palette();
+        let enter = 1. - (1. - u * 4.).max(0.).powi(3);
+        let mut s = Stage {
+            canvas,
+            origin: (left - self.p(10.), top + self.p(18. - 4. * enter - 3. * u)),
+            scale: self.scale,
+            alpha: (u * 7.).min(1.) * ((1. - u) * 4.).min(1.),
+        };
+        // A thought bubble with a hand-drawn, two-stroke check.
+        s.dot(10., 8., 1.5, c.accent);
+        s.dot(0., 0., 10., c.paper);
+        s.ring(0., 0., 9.4, c.accent);
+        let a = ((u - 0.08) * 7.).clamp(0., 1.);
+        let b = ((u - 0.22) * 5.5).clamp(0., 1.);
+        if a > 0. {
+            s.stroke((-4.5, 0.), (-4.5 + 3.2 * a, 3. * a), 2.1, c.accent);
+        }
+        if b > 0. {
+            s.stroke((-1.3, 3.), (-1.3 + 5.8 * b, 3. - 6.5 * b), 2.1, c.accent);
+        }
+    }
+
     pub(super) fn paint_gesture(
         &self,
         canvas: &mut Canvas,

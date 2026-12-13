@@ -1281,8 +1281,8 @@ impl EditSession_Impl {
                         )
                     })
                     .unwrap_or_default();
-                // The draft is in the document: Taotao hops when the strip
-                // hides (which may already happen inside EndComposition).
+                // Confirm output when the strip hides (which may already
+                // happen inside EndComposition).
                 if let Ok(mut s) = self.state.try_borrow_mut() {
                     s.ui.note_output();
                 }

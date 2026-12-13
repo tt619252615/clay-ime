@@ -6,6 +6,7 @@
 
 **角色配色**
 - 默认主题 `auto` 根据所选形象给候选条、翻译卡片和桌面状态条配色，明暗跟随 Windows。固定主题继续有效，右键选「主题 → 跟随形象（明暗随系统）」即可恢复联动。[查看效果](../assets/previews/looks-linked.png)
+- 29 款形象各有专属图案和配饰色。候选条与桌面状态条使用相同渐变，候选高亮增加细描边。[玩偶主题](../assets/previews/looks-theme-dolls.png) · [二次元角色主题](../assets/previews/looks-theme-portraits.png)
 
 **九位新角色**
 - 「陶陶形象 → 二次元角色」新增花火、晴葵、雪铃、绯奏、森萤、墨糖、青瓷、琥珀和汐音。原有 20 款形象的编号和配置名保持不变。[查看立绘和 27 个互动表情](../assets/previews/looks-story-cast.png)
@@ -13,6 +14,7 @@
 
 **打字与互动**
 - 连续输入时保持敲键姿势，键帽交替亮起。降低单次按键的位移，取消打字时反复左右倾斜、拉伸和选词后突然比心。[模拟输入动图](../assets/previews/looks-typing.gif)
+- 选词时轻亮空格键，鼠标移入候选区不再打断敲键。候选行收起时保持草稿宽度。上屏后桌面角色短暂停手、微笑并显示小对勾，连续输入可以打断这个动作。[六款形象的上屏对照](../assets/previews/looks-confirm.gif)
 - 每款形象新增敲键、休息和鼓励姿势，共 87 张。待机与「和陶陶互动」菜单均可看到。[原有 20 款形象](../assets/previews/looks-desk-classics.png) · [九位新角色](../assets/previews/looks-desk.png)
 
 ## [0.3.4](https://github.com/tt619252615/clay-ime/releases/tag/v0.3.4)

@@ -1,11 +1,9 @@
 //! Desktop Taotao: a small mascot that lives on the desktop. She sits on a
 //! status plate (中/英 badge + what the input method is doing) and moves with
-//! it: a hop per keystroke, holding the Enter key while translating, waving
-//! when English lands. She reacts to typing as it happens (skin::Motion):
-//! bobbing along with each key, leaning back at Backspace, a happy hop and a
-//! sparkle when a candidate is picked, a bigger one when the draft is output,
-//! a glance at the badge when 中/英 switches, and a stretch after a long
-//! typing session. While nothing is being typed she has a life of her own:
+//! it: a keyboard for continuous typing, a glint on picking a candidate,
+//! a smile and a check on output. She holds the Enter key while translating,
+//! waves when English lands and stretches after a long typing session.
+//! While nothing is being typed she has a life of her own:
 //! now and then a little action (wave, hop, sway, look around, think, hum,
 //! stretch), and after a while a nap.
 //!
@@ -310,6 +308,12 @@ impl Pet {
         if activity != self.activity {
             self.activity = activity;
             self.since = Instant::now();
+            if matches!(
+                activity,
+                Activity::Translating | Activity::Done | Activity::Failed
+            ) {
+                self.motion = Motion::default();
+            }
             if activity != Activity::Idle {
                 self.antic = None;
                 self.reply = None;
@@ -403,7 +407,7 @@ impl Pet {
         self.pats = (count % 4, now);
         self.reply = Some(line);
         if count == 3 && self.look == Look::Classic {
-            self.react(Reaction::Commit);
+            self.react(Reaction::Celebrate);
         }
     }
     /// Done/Failed are shown briefly, then she is idle again.
@@ -700,12 +704,20 @@ impl Pet {
             Some((Antic::Hum | Antic::Stretch | Antic::Nap, _)) => Mood::Blink,
             _ if self.motion.wincing() => Mood::Blink,
             None if self.motion.typing() && self.activity() == Activity::Typing => Mood::Typing,
-            _ if self.animations
-                && (self.poked.elapsed().as_secs_f32() % BLINK_PERIOD) > BLINK_PERIOD - 0.14 =>
-            {
-                Mood::Blink
-            }
-            _ => Mood::Peek,
+            None if self.activity() == Activity::Idle => self
+                .motion
+                .confirmation()
+                .map_or_else(|| self.resting_mood(), |(pose, _)| pose),
+            _ => self.resting_mood(),
+        }
+    }
+    fn resting_mood(&self) -> Mood {
+        if self.animations
+            && (self.poked.elapsed().as_secs_f32() % BLINK_PERIOD) > BLINK_PERIOD - 0.14
+        {
+            Mood::Blink
+        } else {
+            Mood::Peek
         }
     }
     /// One short line on the plate. Never contains typed text.
@@ -772,10 +784,12 @@ impl Pet {
         }
     }
     fn rest(&self) -> f32 {
-        if self.look.portrait() {
-            0.11
-        } else {
-            SPRITE_REST
+        match self.look {
+            // These portraits sit lower in their frames. Leave a little
+            // more shoulder visible to match their seated eye line.
+            Look::Tide | Look::Mint | Look::Nova => 0.07,
+            look if look.portrait() => 0.11,
+            _ => SPRITE_REST,
         }
     }
     fn plate(&self) -> [f32; 4] {
@@ -924,7 +938,7 @@ impl Pet {
             c.edge,
             1.0,
         );
-        canvas.round(rect, radius, c.paper, 1.0);
+        canvas.paper(rect, radius, self.theme, self.look, self.scale);
     }
 
     fn paint_badge(
@@ -1065,12 +1079,12 @@ impl Pet {
         } else {
             mood
         };
-        let side = match (self.look, typing) {
-            (Look::Classic, true) => (width as f32 * 0.84).round() as u32,
-            // A portrait's shoulders normally sit behind the plate. Keep
-            // the top of her head anchored while exposing the keyboard.
-            (look, true) if look.portrait() => (width as f32 * (1. - self.rest())).round() as u32,
-            _ => width,
+        // Desk art already has a margin around the original's hair.
+        // Match the height above the plate for cropped portraits.
+        let side = if typing && self.look.portrait() {
+            (width as f32 * (1. - self.rest())).round() as u32
+        } else {
+            width
         };
         let Some(index) = extra.or_else(|| self.scaled(Pose::Base(base), side)) else {
             return;
@@ -1108,7 +1122,7 @@ impl Pet {
         if typing {
             let lights = if let Some((Antic::Type, t)) = self.antic() {
                 let beat = (t * std::f32::consts::TAU * 2.7).sin();
-                [beat.max(0.), (-beat).max(0.)]
+                [beat.max(0.), (-beat).max(0.), 0.]
             } else {
                 self.motion.keys()
             };
@@ -1139,6 +1153,11 @@ impl Pet {
         let anchor_y = (st + self.p(10.0)).max(self.p(MARGIN + 6.0));
         let antic = self.antic();
         let translating = self.activity() == Activity::Translating;
+        if antic.is_none() && self.activity() == Activity::Idle {
+            if let Some((_, progress)) = self.motion.confirmation() {
+                self.paint_confirmation(canvas, sl, st, progress);
+            }
+        }
         if translating || matches!(antic, Some((Antic::Think, _))) {
             let (w, h) = (self.p(30.0), self.p(15.0));
             let rect = [
@@ -1925,7 +1944,7 @@ mod tests {
         assert_eq!(pet.tick_ms(), 400);
     }
     #[test]
-    fn typing_holds_the_keyboard_until_commit_and_respects_quiet_mode() {
+    fn typing_finishes_on_the_keyboard_and_respects_quiet_mode() {
         let mut pet = Pet::new(true, 8);
         pet.set_look(Look::Amber);
         pet.set_activity(Activity::Typing);
@@ -1937,15 +1956,67 @@ mod tests {
             assert_eq!(pet.lean(), 0.);
             assert_eq!(pet.stretch(), 1.);
         }
+        // Match WM_CLAY_MASCOT report order, including the idle report.
+        pet.set_activity(Activity::Idle);
         pet.nudge(Nudge::Commit);
-        assert_ne!(pet.frame_mood(), Mood::Typing);
+        assert_eq!(pet.frame_mood(), Mood::Typing);
+        assert_eq!(pet.hop(), 0.);
+        pet.set_activity(Activity::Typing);
+        pet.nudge(Nudge::Key);
+        assert_eq!(pet.frame_mood(), Mood::Typing);
+        assert!(pet.motion.confirmation().is_none());
+        pet.set_activity(Activity::Idle);
+        pet.nudge(Nudge::Commit);
         pet.set_activity(Activity::Translating);
+        assert!(pet.motion.confirmation().is_none());
         assert_eq!(pet.frame_mood(), Mood::Thinking);
         pet.set_activity(Activity::Typing);
         pet.set_animations(false);
         pet.nudge(Nudge::Key);
         pet.nudge(Nudge::Key);
         assert_eq!(pet.frame_mood(), Mood::Peek);
+        assert!(!pet.moving());
+    }
+    #[test]
+    fn confirmation_stays_left_of_every_face_and_above_the_plate() {
+        let mut pet = Pet::new(true, 7);
+        for (look, key, _) in super::super::skin::LOOKS {
+            pet.set_look(look);
+            for scale in [0.75, 1.5, 2.25] {
+                pet.scale = scale;
+                let (w, h) = pet.size();
+                let [x, y, _, _] = pet.sprite_box();
+                for u in [0.1, 0.4, 0.8] {
+                    let mut canvas = Canvas::new(w, h);
+                    pet.paint_confirmation(&mut canvas, x, y, u);
+                    let mut painted = false;
+                    for (i, pixel) in canvas.pixels.chunks_exact(4).enumerate() {
+                        if pixel[3] > 0 {
+                            painted = true;
+                            let px = (i % w as usize) as f32;
+                            let py = (i / w as usize) as f32;
+                            assert!(px > 0. && px < x + pet.p(3.), "{key}");
+                            assert!(py > 0. && py < pet.plate()[1], "{key}");
+                        }
+                    }
+                    assert!(painted, "{key}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn cancelling_and_quiet_mode_never_confirm_a_word() {
+        let mut pet = Pet::new(true, 9);
+        pet.set_activity(Activity::Typing);
+        pet.nudge(Nudge::Key);
+        pet.nudge(Nudge::Key);
+        pet.nudge(Nudge::Pick);
+        pet.set_activity(Activity::Idle);
+        assert!(pet.motion.confirmation().is_none());
+        assert_eq!(pet.frame_mood(), Mood::Peek);
+        pet.set_animations(false);
+        pet.nudge(Nudge::Commit);
+        assert!(pet.motion.confirmation().is_none());
         assert!(!pet.moving());
     }
     #[test]

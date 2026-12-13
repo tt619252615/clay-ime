@@ -144,7 +144,12 @@ mod tests {
             for dark in [false, true] {
                 let theme = resolve(name, || dark);
                 let classic = if dark { Theme::Dark } else { Theme::Light };
-                assert_eq!(theme.palette(Look::Classic), classic.palette(Look::Classic));
+                let auto = theme.palette(Look::Classic);
+                let fixed = classic.palette(Look::Classic);
+                assert_eq!(auto.paper, fixed.paper);
+                assert_eq!(auto.ink, fixed.ink);
+                assert_eq!(auto.accent, fixed.accent);
+                assert_ne!(auto.ink_faint, fixed.ink_faint);
                 assert_ne!(theme.palette(Look::Tide), theme.palette(Look::Rosin));
             }
         }

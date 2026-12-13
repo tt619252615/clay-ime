@@ -5,7 +5,20 @@ use super::{Look, Palette, DARK, INK, LIGHT, PAPER};
 
 pub(super) fn palette(look: Look, dark: bool) -> &'static Palette {
     let pair = match look {
-        Look::Classic => &[LIGHT, DARK],
+        // Keep the original paper and terracotta. Strengthen the small
+        // labels over tinted backgrounds in auto mode only.
+        Look::Classic => &[
+            Palette {
+                ink_soft: [108, 77, 59],
+                ink_faint: [117, 90, 72],
+                chip_tr: [255, 241, 230],
+                ..LIGHT
+            },
+            Palette {
+                ink_faint: [200, 180, 166],
+                ..DARK
+            },
+        ],
         Look::Cat => &const { colors(0x984619, 0xffb777, 0xff902d) },
         Look::Star => &const { colors(0x56408e, 0xc6b1ff, 0x9364e6) },
         Look::Peach => &const { colors(0x9d4054, 0xffadba, 0xff8391) },

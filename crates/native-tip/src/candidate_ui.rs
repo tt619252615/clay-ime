@@ -444,7 +444,7 @@ impl CandidateUi {
         }
     }
     pub fn hide(&mut self) {
-        // The draft was output (a hop) or cancelled (just back to idle).
+        // Only a real output gets a confirmation. Cancellation goes straight to idle.
         let output = std::mem::take(&mut self.output);
         self.draft.clear();
         if matches!(
@@ -455,7 +455,7 @@ impl CandidateUi {
                 .set_activity(Activity::Idle, output.then_some(Nudge::Commit));
         }
         self.content.visible = false;
-        self.content.skin.motion = skin::Motion::default();
+        self.content.skin.end_draft();
         self.content.pressed = None;
         self.content.skin.hovered = None;
         self.content.skin.selection = None;

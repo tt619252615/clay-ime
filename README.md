@@ -37,8 +37,9 @@
 - **只用本机模型**：通过 `127.0.0.1` 上的 Ollama 翻译；普通中文、英文输入从不调用模型。
 - **热更新**：已启用加载器的普通应用会在输入空闲时检查新版本。首次启用后请重开已打开的应用。管理员应用使用加载器所在包的版本。
 - **桌面陶陶** 会显示中/英和输入状态。默认情况下，[候选条、翻译卡片和桌面状态条随角色换色](assets/previews/looks-linked.png)，明暗跟随 Windows。右键可调大小、[固定主题](docs/GUIDE.md#选择主题)，也可以让她[比心或吹泡泡](assets/previews/paper-ink-actions.gif)。
+- **角色主题** 将发饰和道具画在角色下方，候选高亮和卡片渐变也会随角色变化。查看[玩偶的 14 组配色](assets/previews/looks-theme-dolls.png)和[二次元角色的 15 组配色](assets/previews/looks-theme-portraits.png)。
 - **[陶陶形象](docs/GUIDE.md#选择陶陶形象)** 可在 15 位二次元女生与 14 款陶陶玩偶之间切换。长按后松开看[星航少女倒数升空、小画师画向日葵](assets/previews/looks-chibi.gif)。拖动松手、反复摸头和连拍四下还能看到[各自的小表情和动作](assets/previews/looks-reactions.gif)。
-- **[陪你敲键](assets/previews/looks-typing.gif)** 连续输入时，陶陶会拿出小键盘，左右键帽轮流亮起。29 款形象都增加了[敲键、休息和鼓励姿势](assets/previews/looks-desk.png)，也可以[看看原有角色的新动作](assets/previews/looks-desk-classics.png)。
+- **[陪你敲键](assets/previews/looks-typing.gif)** 连续输入时，陶陶会拿出小键盘，左右键帽轮流亮起。选词时空格键轻亮，[上屏后她会微笑、画出小对勾](assets/previews/looks-confirm.gif)。29 款形象都增加了[敲键、休息和鼓励姿势](assets/previews/looks-desk.png)，也可以[看看原有角色的新动作](assets/previews/looks-desk-classics.png)。
 
 ## 快速开始
 

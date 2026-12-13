@@ -28,8 +28,16 @@ fn place(sheet: &mut RgbaImage, canvas: Canvas, x: i64, bottom: i64) {
     overlay(sheet, &pixels, x, bottom - canvas.height as i64);
 }
 
-fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Show {
+    Story,
+    Reactions,
+    Confirm,
+}
+
+fn animate(path: &str, cast: &[Look], show: Show) -> image::ImageResult<()> {
     use image::{Delay, Frame};
+    use protocol::{Activity, Nudge};
     use std::time::{Duration, Instant};
 
     let story = !cast.is_empty();
@@ -53,12 +61,20 @@ fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()>
         let dark = i % 2 == 1;
         let mut pet = pet::preview_pet(if dark { "ink" } else { "paper" }, 1.5);
         if let Some(&look) = cast.get(i) {
-            assert!(look.load_sheet());
-            if reactions {
+            if look == Look::Classic {
+                skin::sprite(Mood::Peek);
+                skin::sprite(Mood::Blink);
+            } else {
+                assert!(look.load_sheet());
+            }
+            if show == Show::Confirm {
+                assert!(look.load_keyboard());
+            }
+            if show == Show::Reactions {
                 assert!(gestures::load(look));
             }
             pet.set_look(look);
-            if look as u32 >= Look::Matsuri as u32 {
+            if show == Show::Confirm || look as u32 >= Look::Matsuri as u32 {
                 pet.theme = Theme::Character { dark };
             }
         }
@@ -76,18 +92,32 @@ fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()>
     // quantisation cannot change the gaps between pats.
     let mut frames = Vec::new();
     let start = Instant::now();
-    let delay = if story { 90 } else { 50 };
-    let frame_count = if story { 90 } else { 76 };
+    let (delay, frame_count) = match (show, story) {
+        (Show::Confirm, _) => (50, 92),
+        (_, true) => (90, 90),
+        (_, false) => (50, 76),
+    };
     for i in 0..frame_count {
         std::thread::sleep(Duration::from_millis(i * delay).saturating_sub(start.elapsed()));
         if story {
             for (pet, _, _) in &mut actors {
-                match (reactions, i) {
-                    (true, 4) => pet.play(Antic::Land),
-                    (true, 21) => pet.play(Antic::Gesture(Gesture::Bashful)),
-                    (true, 55) => pet.play(Antic::Gesture(Gesture::Cheer)),
-                    (false, 5) => pet.play(Antic::Story),
-                    (false, 68) => pet.play(Antic::Nuzzle),
+                match (show, i) {
+                    // Select into the draft, commit, then type through a
+                    // direct commit and pause before confirming from rest.
+                    (Show::Confirm, 4 | 8 | 11 | 36 | 39 | 46 | 49) => {
+                        pet.set_activity(Activity::Typing);
+                        pet.nudge(Nudge::Key);
+                    }
+                    (Show::Confirm, 15 | 53) => pet.nudge(Nudge::Pick),
+                    (Show::Confirm, 21 | 43 | 72) => {
+                        pet.set_activity(Activity::Idle);
+                        pet.nudge(Nudge::Commit);
+                    }
+                    (Show::Reactions, 4) => pet.play(Antic::Land),
+                    (Show::Reactions, 21) => pet.play(Antic::Gesture(Gesture::Bashful)),
+                    (Show::Reactions, 55) => pet.play(Antic::Gesture(Gesture::Cheer)),
+                    (Show::Story, 5) => pet.play(Antic::Story),
+                    (Show::Story, 68) => pet.play(Antic::Nuzzle),
                     _ => {}
                 }
                 pet.tick();
@@ -359,6 +389,51 @@ fn linked(path: &str) -> image::ImageResult<()> {
     sheet.save(path)
 }
 
+// Paired samples of the auto theme, using the menu's own labels.
+fn themes(path: &str, portraits: bool) -> image::ImageResult<()> {
+    const W: u32 = 400;
+    const H: u32 = 198;
+    let cast: Vec<_> = LOOKS
+        .into_iter()
+        .filter(|(look, _, _)| look.portrait() == portraits)
+        .collect();
+    let mut sheet = RgbaImage::new(2 * W, H * cast.len() as u32);
+    for (row, (look, _, name)) in cast.into_iter().enumerate() {
+        if look == Look::Classic {
+            skin::sprite(Mood::Peek);
+        } else {
+            assert!(look.load_sheet());
+        }
+        for dark in [false, true] {
+            let mut cell = RgbaImage::from_pixel(W, H, if dark { INK_BG } else { PAPER_BG });
+            let mut strip = skin::preview_skin("candidate", 1.);
+            strip.set_look(look);
+            strip.theme = Theme::Character { dark };
+            let (w, _) = strip.layout(&mut Gdi, W as i32);
+            let offset = (i64::from(W) - i64::from(w)) / 2;
+            let mut label = Canvas::new(260, 36);
+            Gdi.draw(
+                &mut label,
+                name,
+                [0, 0, 260, 36],
+                16,
+                strip.theme.palette(look).accent,
+                true,
+                false,
+            );
+            place(&mut cell, label, offset + 12, 53);
+            place(&mut cell, strip.paint(&mut Gdi), offset, i64::from(H) - 6);
+            overlay(
+                &mut sheet,
+                &cell,
+                i64::from(dark) * i64::from(W),
+                row as i64 * i64::from(H),
+            );
+        }
+    }
+    sheet.save(path)
+}
+
 // A scripted draft, never a real user's keys or input. Exercise both
 // renderers together, including the pause after a pick and a correction.
 fn typing(path: &str) -> image::ImageResult<()> {
@@ -432,14 +507,18 @@ fn typing(path: &str) -> image::ImageResult<()> {
                 strip.has_next_page = !strip.candidates.is_empty();
                 strip.layout(&mut Gdi, 485);
             }
-            if i == 53 {
+            if i == 44 {
                 pet.set_activity(Activity::Idle);
                 pet.nudge(Nudge::Commit);
             }
             pet.tick();
             let floor = row as i64 * 280 + 258;
-            if i < 53 {
-                place(&mut frame, strip.paint(&mut Gdi), 21, floor);
+            if i < 44 {
+                // Like a real below-caret window, anchor the top of the
+                // card as the candidate row appears and disappears.
+                let canvas = strip.paint(&mut Gdi);
+                let bottom = row as i64 * 280 + 128 + i64::from(canvas.height - strip.card_top());
+                place(&mut frame, canvas, 21, bottom);
             }
             place(&mut frame, pet.paint(&mut Gdi), 506, floor);
         }
@@ -458,17 +537,19 @@ fn main() -> image::ImageResult<()> {
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
             "linked" => return linked(&path),
+            "theme-dolls" | "theme-portraits" => return themes(&path, group == "theme-portraits"),
             "typing" => return typing(&path),
             "expressions" => return expressions(&path, &LOOKS[..20], Gallery::Expressions),
             "story-cast" => return expressions(&path, &LOOKS[20..], Gallery::Portraits),
             "desk" => return expressions(&path, &LOOKS[20..], Gallery::Desk),
             "desk-classics" => return expressions(&path, &LOOKS[..20], Gallery::Desk),
-            "voyage" => return animate(&path, &[Look::Celadon,Look::Amber,Look::Aria], false),
+            "confirm" => return animate(&path, &[Look::Classic, Look::Gpt, Look::Claude, Look::Tide, Look::Celadon, Look::Aria], Show::Confirm),
+            "voyage" => return animate(&path, &[Look::Celadon,Look::Amber,Look::Aria], Show::Story),
             "stories" => {
                 let cast: Vec<_> = LOOKS[20..26].iter().map(|entry| entry.0).collect();
-                return animate(&path, &cast, false);
+                return animate(&path, &cast, Show::Story);
             }
-            "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto], false),
+            "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto], Show::Story),
             "portraits" => {
                 return animate(
                     &path,
@@ -479,7 +560,7 @@ fn main() -> image::ImageResult<()> {
                         Look::Tide,
                         Look::Kite,
                         Look::Maple,
-                    ], false,
+                    ], Show::Story,
                 )
             }
             "wardrobe" => {
@@ -492,7 +573,7 @@ fn main() -> image::ImageResult<()> {
                         Look::Dj,
                         Look::Cake,
                         Look::Panda,
-                    ], false,
+                    ], Show::Story,
                 )
             }
             "chibi" | "reactions" => {
@@ -505,14 +586,14 @@ fn main() -> image::ImageResult<()> {
                         Look::DeepSeek,
                         Look::Qwen,
                         Look::Claude,
-                    ], group == "reactions",
+                    ], if group == "reactions" {Show::Reactions} else { Show::Story },
                 )
             }
             "pairs" => return pairs(&path),
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast, stories, voyage, linked, desk, desk-classics or typing"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast, stories, voyage, linked, theme-dolls, theme-portraits, desk, desk-classics, typing or confirm"),
         };
         return gallery(&path, group);
     }
@@ -520,7 +601,7 @@ fn main() -> image::ImageResult<()> {
         skin::sprite(mood);
     }
     if path.ends_with(".gif") {
-        return animate(&path, &[], false);
+        return animate(&path, &[], Show::Story);
     }
     let mut sheet = RgbaImage::new(1240, 760);
     for (row, theme, action, background) in [

@@ -44,11 +44,11 @@
 
 [原有 20 款形象的 60 个互动表情](previews/looks-expressions.png)存放在 `mascot/gestures-<组名>-v1.png`，每行一款形象，三列依次为惊讶、害羞和开心。[花火等九位新角色的 27 个表情](previews/looks-story-cast.png)放在各自图集的第四行，顺序相同。
 
-[模拟连续输入、退格、选词与上屏](previews/looks-typing.gif)时，输入法与桌面陶陶共用同一张敲键图。敲键时左右键帽分别响应，头像保持稳定。[原有 20 款](previews/looks-desk-classics.png)和[新增九款](previews/looks-desk.png)各有三种新姿势。
+[模拟连续输入、退格、选词与上屏](previews/looks-typing.gif)时，输入法与桌面陶陶共用同一张敲键图。敲键时左右键帽分别响应，头像保持稳定。[原有 20 款](previews/looks-desk-classics.png)和[新增九款](previews/looks-desk.png)各有三种新姿势。 [六款形象的上屏对照](previews/looks-confirm.gif)依次演示选词后上屏、直接上屏后马上续打、停顿后再上屏。
 
 `mascot/desk-<组名>-v1.png` 每行一位角色，依次为敲键、休息和鼓励。`crates/pack-looks.rs` 单独打包敲键图，再把休息和鼓励接到原有三个表情后面，生成每位角色的五帧表情图。桌面端 `gestures.rs` 定义动作名、时长和位移，输入法 DLL 不嵌入这五帧表情。
 
-[角色配色对照](previews/looks-linked.png)使用候选条和桌面陶陶的实际绘制代码。`crates/native-tip/src/character_colors.rs` 在编译时为每款形象生成浅色和深色两套配色，不依赖图集解码。
+[角色配色对照](previews/looks-linked.png)使用候选条和桌面陶陶的实际绘制代码。`crates/native-tip/src/character_colors.rs` 在编译时为每款形象生成浅色和深色两套配色，不依赖图集解码。 `character_art.rs` 用角色配饰的颜色给卡片加上渐变，在角色下方原有的留白里绘制专属图案。图案随卡片底图缓存，隐藏人物时不绘制。可查看[玩偶主题](previews/looks-theme-dolls.png)和[二次元角色主题](previews/looks-theme-portraits.png)的明暗对照。
 
 [二次元角色的三连动作](previews/looks-cast.png) · [玩偶的三连动作](previews/looks-ai.png) · [其他六套换装](previews/looks-costumes.png)
 
@@ -59,10 +59,10 @@
 在 Windows 仓库根目录可重建预览。对照图使用待机帧和候选条示例，三连动作图与 GIF 使用桌面陶陶的绘制代码。
 
 ```powershell
-foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions', 'story-cast', 'linked', 'desk', 'desk-classics') {
+foreach ($group in 'pairs', 'cast', 'ai', 'costumes', 'expressions', 'story-cast', 'linked', 'theme-dolls', 'theme-portraits', 'desk', 'desk-classics') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.png" $group
 }
-foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions', 'stories', 'voyage', 'typing') {
+foreach ($group in 'show', 'chibi', 'portraits', 'wardrobe', 'reactions', 'stories', 'voyage', 'typing', 'confirm') {
     cargo run --release --locked --manifest-path crates/native-tip/Cargo.toml --example theme-preview -- "assets/previews/looks-$group.gif" $group
 }
 ```
