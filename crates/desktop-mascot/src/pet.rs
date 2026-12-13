@@ -70,6 +70,7 @@ pub enum Antic {
     Bubbles,
     Dance,
     Read,
+    Type,
     Stars,
     Nuzzle,
     Gesture(Gesture),
@@ -82,7 +83,7 @@ pub enum Antic {
     Nap,
 }
 impl Antic {
-    const AWAKE: [Antic; 12] = [
+    const AWAKE: [Antic; 13] = [
         Antic::Wave,
         Antic::Hop,
         Antic::Sway,
@@ -94,6 +95,7 @@ impl Antic {
         Antic::Heart,
         Antic::Dance,
         Antic::Read,
+        Antic::Type,
         Antic::Stars,
     ];
     const COSTUME: [Antic; 4] = [Antic::Story, Antic::Intro, Antic::Action, Antic::Finale];
@@ -109,6 +111,7 @@ impl Antic {
             Antic::Bubbles => 2.8,
             Antic::Dance => 3.2,
             Antic::Read => 4.0,
+            Antic::Type => 3.2,
             Antic::Stars => 2.6,
             Antic::Nuzzle => 1.4,
             Antic::Story => routine(look).cuts[2],
@@ -246,6 +249,7 @@ impl Pet {
             (Antic::Dance, "跳一支舞"),
             (Antic::Stars, "追流星"),
             (Antic::Read, "看会儿书"),
+            (Antic::Type, "陪你敲键"),
             (Antic::Stretch, "伸懒腰"),
             (Antic::Nap, "打个盹"),
             (Antic::Story, routine(self.look).title),
@@ -273,6 +277,9 @@ impl Pet {
             Look::Rosin => ["拿起小提琴", "闭眼拉琴", "接过玫瑰"],
             Look::Lumen => ["指尖停萤", "捧起光瓶", "放飞萤火虫"],
             Look::Noir => ["展开纸牌", "挥动魔杖", "变出黑猫"],
+            Look::Celadon => ["提笔蘸墨", "团扇画鱼", "锦鲤出画"],
+            Look::Amber => ["翻开地图", "校准罗盘", "打开宝箱"],
+            Look::Aria => ["举起话筒", "闭眼放歌", "托起水母"],
             Look::Grok | Look::Nova => ["挥发车旗", "发射火箭", "捧起星球"],
             Look::Gemini | Look::Lyra => ["看水晶球", "召唤双星", "抱星星玩偶"],
             Look::DeepSeek => ["听贝壳", "吹海洋泡泡", "抱小蓝鲸"],
@@ -503,7 +510,7 @@ impl Pet {
                             self.idle_bag.insert(3 + 4 * i, beat);
                         }
                     }
-                    // Slip one new reaction into each third of the round.
+                    // Space reactions throughout the round.
                     let mut reactions = Gesture::ALL;
                     let stride = self.idle_bag.len() / reactions.len();
                     for i in (0..reactions.len()).rev() {
@@ -557,7 +564,7 @@ impl Pet {
     }
     /// Vertical squash and stretch.
     fn stretch(&self) -> f32 {
-        self.motion.squash() * self.antic_stretch()
+        self.antic_stretch()
     }
     fn antic_stretch(&self) -> f32 {
         match self.antic() {
@@ -667,6 +674,7 @@ impl Pet {
             Some((Antic::Action, _)) => Mood::Action,
             Some((Antic::Finale, _)) => Mood::Finale,
             Some((Antic::Read, _)) => Mood::Thinking,
+            Some((Antic::Type, _)) => Mood::Typing,
             Some((Antic::Dance, t)) => match (t / 0.4) as u32 % 4 {
                 0 | 2 => Mood::Success,
                 1 => Mood::Blink,
@@ -691,7 +699,7 @@ impl Pet {
             Some((Antic::Gesture(g), t)) => g.bookend(t / g.seconds(self.look)),
             Some((Antic::Hum | Antic::Stretch | Antic::Nap, _)) => Mood::Blink,
             _ if self.motion.wincing() => Mood::Blink,
-            _ if self.look != Look::Classic && self.motion.celebrating() => Mood::Heart,
+            None if self.motion.typing() && self.activity() == Activity::Typing => Mood::Typing,
             _ if self.animations
                 && (self.poked.elapsed().as_secs_f32() % BLINK_PERIOD) > BLINK_PERIOD - 0.14 =>
             {
@@ -1051,7 +1059,20 @@ impl Pet {
             };
             self.scaled(Pose::Extra(g), side)
         });
-        let Some(index) = extra.or_else(|| self.scaled(Pose::Base(mood), width)) else {
+        let typing = mood == Mood::Typing && self.look.ready(mood).is_some();
+        let base = if mood == Mood::Typing && !typing {
+            Mood::Peek
+        } else {
+            mood
+        };
+        let side = match (self.look, typing) {
+            (Look::Classic, true) => (width as f32 * 0.84).round() as u32,
+            // A portrait's shoulders normally sit behind the plate. Keep
+            // the top of her head anchored while exposing the keyboard.
+            (look, true) if look.portrait() => (width as f32 * (1. - self.rest())).round() as u32,
+            _ => width,
+        };
+        let Some(index) = extra.or_else(|| self.scaled(Pose::Base(base), side)) else {
             return;
         };
         let [left, _, _, _] = self.sprite_box();
@@ -1065,7 +1086,12 @@ impl Pet {
             _ => (0., 0., 0.),
         };
         let left = left + (width - image.width()) as f32 * 0.5 + self.p(dx);
-        let bottom = plate_top + image.height() as f32 * self.rest() - self.p(self.hop() + dy);
+        let bottom = if typing && self.look.portrait() {
+            plate_top
+        } else {
+            let lift = if typing { 0. } else { self.hop() + dy };
+            plate_top + image.height() as f32 * self.rest() - self.p(lift)
+        };
         let other = wave_index.map(|i| (&self.sprites[i].2, wave.unwrap_or(0.0)));
         canvas.figure(
             image,
@@ -1079,6 +1105,15 @@ impl Pet {
         );
         // Sparkles by her head, on the side facing the plate's text.
         let c = self.palette();
+        if typing {
+            let lights = if let Some((Antic::Type, t)) = self.antic() {
+                let beat = (t * std::f32::consts::TAU * 2.7).sin();
+                [beat.max(0.), (-beat).max(0.)]
+            } else {
+                self.motion.keys()
+            };
+            canvas.key_lights(left, bottom, image.width() as f32, lights, c.accent);
+        }
         let head_x = left + image.width() as f32 * 0.2;
         let head_y = bottom - image.height() as f32 * 0.8;
         for sparkle in self.motion.sparkles() {
@@ -1336,6 +1371,8 @@ impl Pet {
         let width = (radius * 2.0 * 1.7).round().max(1.0) as u32;
         let mood = match self.frame_mood() {
             Mood::SuccessWave => Mood::Success,
+            // The small round avatar only shows the face.
+            Mood::Typing => Mood::Peek,
             mood => mood,
         };
         if let Some(index) = self.scaled(Pose::Base(mood), width) {
@@ -1662,7 +1699,7 @@ mod tests {
         assert_ne!(pet.antic().unwrap().0, pet.last_antic.unwrap());
         pet.set_look(Look::Classic);
         assert!(pet.antic.is_none() && pet.idle_bag.is_empty());
-        assert_eq!(pet.tricks().len(), 14);
+        assert_eq!(pet.tricks().len(), 17);
     }
     #[test]
     fn reactions_have_distinct_transparent_frames_and_menu_entries() {
@@ -1675,7 +1712,7 @@ mod tests {
             pet.set_look(look);
             assert!(pet.sprites.is_empty());
             let tricks = pet.tricks();
-            assert_eq!(tricks.len(), if look == Look::Classic { 14 } else { 17 });
+            assert_eq!(tricks.len(), if look == Look::Classic { 17 } else { 20 });
             let names: HashSet<_> = tricks.iter().map(|(_, label)| *label).collect();
             assert_eq!(names.len(), tricks.len(), "ambiguous menu for {key}");
             for (g, name) in Gesture::ALL.into_iter().zip(gestures::labels(look)) {
@@ -1797,7 +1834,7 @@ mod tests {
     fn story_hover_and_triple_pat_yield_to_typing() {
         let mut pet = Pet::new(true, 8);
         pet.set_look(Look::Nova);
-        assert_eq!(pet.tricks().len(), 17);
+        assert_eq!(pet.tricks().len(), 20);
         pet.set_hover(PetHit::Sprite);
         pet.hover_since = Some(Instant::now() - Duration::from_secs(1));
         pet.tick();
@@ -1886,6 +1923,30 @@ mod tests {
         assert_eq!(pet.status(), "中文输入");
         assert!(!pet.moving());
         assert_eq!(pet.tick_ms(), 400);
+    }
+    #[test]
+    fn typing_holds_the_keyboard_until_commit_and_respects_quiet_mode() {
+        let mut pet = Pet::new(true, 8);
+        pet.set_look(Look::Amber);
+        pet.set_activity(Activity::Typing);
+        pet.nudge(Nudge::Key);
+        assert_eq!(pet.frame_mood(), Mood::Peek);
+        for event in [Nudge::Key, Nudge::Erase, Nudge::Pick, Nudge::Key] {
+            pet.nudge(event);
+            assert_eq!(pet.frame_mood(), Mood::Typing);
+            assert_eq!(pet.lean(), 0.);
+            assert_eq!(pet.stretch(), 1.);
+        }
+        pet.nudge(Nudge::Commit);
+        assert_ne!(pet.frame_mood(), Mood::Typing);
+        pet.set_activity(Activity::Translating);
+        assert_eq!(pet.frame_mood(), Mood::Thinking);
+        pet.set_activity(Activity::Typing);
+        pet.set_animations(false);
+        pet.nudge(Nudge::Key);
+        pet.nudge(Nudge::Key);
+        assert_eq!(pet.frame_mood(), Mood::Peek);
+        assert!(!pet.moving());
     }
     #[test]
     fn theme_changes_invalidate_the_cached_plate_and_avatar() {

@@ -35,10 +35,13 @@ pub enum Look {
     Rosin = 24,
     Lumen = 25,
     Noir = 26,
+    Celadon = 27,
+    Amber = 28,
+    Aria = 29,
 }
 
 // Persistent ids start at one. Zero means follow settings.json.
-pub const LOOKS: [(Look, &str, &str); 26] = [
+pub const LOOKS: [(Look, &str, &str); 29] = [
     (Look::Classic, "classic", "原版 · 针织衫"),
     (Look::Cat, "cat", "橘猫 · 铃铛爪爪"),
     (Look::Star, "star", "星月 · 小魔法师"),
@@ -65,9 +68,14 @@ pub const LOOKS: [(Look, &str, &str); 26] = [
     (Look::Rosin, "rosin", "绯奏 · 玫瑰小提琴手"),
     (Look::Lumen, "lumen", "森萤 · 森林灯语师"),
     (Look::Noir, "noir", "墨糖 · 黑猫魔术师"),
+    (Look::Celadon, "celadon", "青瓷 · 水墨画师"),
+    (Look::Amber, "amber", "琥珀 · 砂海寻宝家"),
+    (Look::Aria, "aria", "汐音 · 水母歌姬"),
 ];
 
 type Sheet = [RgbaImage; 9];
+static KEYBOARDS: [OnceLock<Option<RgbaImage>>; LOOKS.len()] =
+    [const { OnceLock::new() }; LOOKS.len()];
 static SHEETS: [OnceLock<Option<Sheet>>; LOOKS.len() - 1] =
     [const { OnceLock::new() }; LOOKS.len() - 1];
 static WARM: [AtomicU8; LOOKS.len()] = [const { AtomicU8::new(0) }; LOOKS.len()];
@@ -88,6 +96,9 @@ impl Look {
                 | Self::Rosin
                 | Self::Lumen
                 | Self::Noir
+                | Self::Celadon
+                | Self::Amber
+                | Self::Aria
         )
     }
 
@@ -99,35 +110,61 @@ impl Look {
         &SHEETS[self as usize - 2]
     }
 
-    fn bytes(self) -> &'static [u8] {
-        match self {
-            Self::Classic => unreachable!("original frames are stored separately"),
-            Self::Cat => include_bytes!(concat!(env!("OUT_DIR"), "/cat.png")),
-            Self::Star => include_bytes!(concat!(env!("OUT_DIR"), "/star.png")),
-            Self::Peach => include_bytes!(concat!(env!("OUT_DIR"), "/peach.png")),
-            Self::Dj => include_bytes!(concat!(env!("OUT_DIR"), "/dj.png")),
-            Self::Cake => include_bytes!(concat!(env!("OUT_DIR"), "/cake.png")),
-            Self::Panda => include_bytes!(concat!(env!("OUT_DIR"), "/panda.png")),
-            Self::Gpt => include_bytes!(concat!(env!("OUT_DIR"), "/gpt.png")),
-            Self::Grok => include_bytes!(concat!(env!("OUT_DIR"), "/grok.png")),
-            Self::Gemini => include_bytes!(concat!(env!("OUT_DIR"), "/gemini.png")),
-            Self::DeepSeek => include_bytes!(concat!(env!("OUT_DIR"), "/deepseek.png")),
-            Self::Qwen => include_bytes!(concat!(env!("OUT_DIR"), "/qwen.png")),
-            Self::Claude => include_bytes!(concat!(env!("OUT_DIR"), "/clay.png")),
-            Self::Mint => include_bytes!(concat!(env!("OUT_DIR"), "/mint.png")),
-            Self::Nova => include_bytes!(concat!(env!("OUT_DIR"), "/nova.png")),
-            Self::Lyra => include_bytes!(concat!(env!("OUT_DIR"), "/lyra.png")),
-            Self::Tide => include_bytes!(concat!(env!("OUT_DIR"), "/tide.png")),
-            Self::Kite => include_bytes!(concat!(env!("OUT_DIR"), "/kite.png")),
-            Self::Maple => include_bytes!(concat!(env!("OUT_DIR"), "/maple.png")),
-            Self::Minto => include_bytes!(concat!(env!("OUT_DIR"), "/minto.png")),
-            Self::Matsuri => include_bytes!(concat!(env!("OUT_DIR"), "/matsuri.png")),
-            Self::Helios => include_bytes!(concat!(env!("OUT_DIR"), "/helios.png")),
-            Self::Flurry => include_bytes!(concat!(env!("OUT_DIR"), "/flurry.png")),
-            Self::Rosin => include_bytes!(concat!(env!("OUT_DIR"), "/rosin.png")),
-            Self::Lumen => include_bytes!(concat!(env!("OUT_DIR"), "/lumen.png")),
-            Self::Noir => include_bytes!(concat!(env!("OUT_DIR"), "/noir.png")),
+    // Keep the keyboard independent of the nine base poses so the
+    // original, non-square mascot can share the same typing animation.
+    fn images(self) -> (&'static [u8], &'static [u8]) {
+        macro_rules! pair {
+            ($key:literal) => {
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $key, ".png")),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/keyboard-", $key, ".png")),
+                )
+            };
         }
+        match self {
+            Self::Classic => (
+                &[],
+                include_bytes!(concat!(env!("OUT_DIR"), "/keyboard-peek.png")),
+            ),
+            Self::Cat => pair!("cat"),
+            Self::Star => pair!("star"),
+            Self::Peach => pair!("peach"),
+            Self::Dj => pair!("dj"),
+            Self::Cake => pair!("cake"),
+            Self::Panda => pair!("panda"),
+            Self::Gpt => pair!("gpt"),
+            Self::Grok => pair!("grok"),
+            Self::Gemini => pair!("gemini"),
+            Self::DeepSeek => pair!("deepseek"),
+            Self::Qwen => pair!("qwen"),
+            Self::Claude => pair!("clay"),
+            Self::Minto => pair!("minto"),
+            Self::Mint => pair!("mint"),
+            Self::Nova => pair!("nova"),
+            Self::Lyra => pair!("lyra"),
+            Self::Tide => pair!("tide"),
+            Self::Kite => pair!("kite"),
+            Self::Maple => pair!("maple"),
+            Self::Matsuri => pair!("matsuri"),
+            Self::Helios => pair!("helios"),
+            Self::Flurry => pair!("flurry"),
+            Self::Rosin => pair!("rosin"),
+            Self::Lumen => pair!("lumen"),
+            Self::Noir => pair!("noir"),
+            Self::Celadon => pair!("celadon"),
+            Self::Amber => pair!("amber"),
+            Self::Aria => pair!("aria"),
+        }
+    }
+
+    pub fn load_keyboard(self) -> bool {
+        KEYBOARDS[self as usize - 1]
+            .get_or_init(|| {
+                image::load_from_memory_with_format(self.images().1, image::ImageFormat::Png)
+                    .ok()
+                    .map(|img| img.into_rgba8())
+            })
+            .is_some()
     }
 
     /// Blocking, only on the warm-up thread or in previews.
@@ -138,7 +175,7 @@ impl Look {
         self.sheet()
             .get_or_init(|| {
                 let atlas =
-                    image::load_from_memory_with_format(self.bytes(), image::ImageFormat::Png)
+                    image::load_from_memory_with_format(self.images().0, image::ImageFormat::Png)
                         .ok()?
                         .into_rgba8();
                 if atlas.width() < 3 || atlas.width() != atlas.height() {
@@ -156,6 +193,9 @@ impl Look {
 
     /// Nonblocking even when a different app has just selected a new look.
     pub fn ready(self, mood: Mood) -> Option<&'static RgbaImage> {
+        if mood == Mood::Typing {
+            return KEYBOARDS[self as usize - 1].get()?.as_ref();
+        }
         if self == Self::Classic {
             return sprite_ready(mood);
         }
@@ -170,6 +210,7 @@ impl Look {
             Mood::Intro => 6,
             Mood::Action => 7,
             Mood::Finale => 8,
+            Mood::Typing => unreachable!(),
         };
         Some(&frames[index])
     }

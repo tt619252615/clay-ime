@@ -112,6 +112,31 @@ impl Pet {
                     self.heart(s.canvas, x, y, self.p(r), s.alpha * (PI * t).sin().max(0.));
                 }
             }
+            Gesture::Break => {
+                // Two slow drifting motes beside the cup or snack.
+                for j in 0..2 {
+                    let v = (u + j as f32 * 0.5).fract();
+                    let x = -18. - j as f32 * 10. + 4. * (TAU * v).sin();
+                    s.ring(
+                        x,
+                        32. - 36. * v,
+                        1.6 + 1.8 * (PI * v).sin(),
+                        self.palette().accent,
+                    );
+                }
+            }
+            Gesture::Encourage => {
+                let a = TAU * u;
+                for i in 0..3 {
+                    let t = a + TAU * i as f32 / 3.;
+                    s.shine(
+                        -23. + 14. * t.cos(),
+                        12. + 13. * t.sin(),
+                        3.6 + 1.5 * t.sin(),
+                        if i == 0 { GOLD } else { self.palette().accent },
+                    );
+                }
+            }
             Gesture::Cheer => self.paint_cheer(&mut s, u),
         }
     }
@@ -423,6 +448,28 @@ impl Pet {
                         s.stroke((x, y), wing, 4., VIOLET);
                         s.stroke((x, y), wing, 2., CREAM);
                     }
+                }
+            }
+            Look::Celadon => {
+                for i in 0..5 {
+                    let t = (i as f32 - 2.) * rise * 0.62;
+                    s.sprout(-29. + t.sin() * 10., 22. - t.cos() * 10., t - PI / 2., PINK);
+                }
+                s.dot(-29., 22., 3.2, GOLD);
+                s.sprout(-39., 25., 0.24, MINT);
+            }
+            Look::Amber => {
+                let x = -34. + 10. * a.sin();
+                s.stroke((-42., -8.), (x, 16.), 1.5, GOLD);
+                s.stroke((-25., -8.), (x, 16.), 1.5, GOLD);
+                s.shine(x, 20., 9. + 2. * rise, GOLD);
+            }
+            Look::Aria => {
+                for (x, phase, color) in [(-42., 0., BLUE), (-20., 0.7, PINK)] {
+                    let dx = 8. * (a * 2. + phase).sin();
+                    s.stroke((x, 30.), (x + dx, 5.), 5., color);
+                    s.stroke((x, 30.), (x + 0.35 * dx, 21.), 5., CREAM);
+                    s.shine(x + dx, 1., 4. * rise, color);
                 }
             }
             Look::Minto => {
@@ -884,6 +931,53 @@ impl Pet {
                     s.dot(x, y + 4., 1.4, PINK);
                     s.shine(x + 15., y - 9., 4., GOLD);
                 }
+            }
+            Look::Celadon => {
+                // Ink ripples give way to the swimming koi.
+                let t = part(0.24, 0.76);
+                s.ring(-34., 17., 5. + 17. * t, MINT);
+                let (x, y) = (-60. + 46. * t, 18. + 8. * (TAU * t).sin());
+                s.stroke((x - 5., y), (x + 3., y), 8., CREAM);
+                s.dot(x, y, 4., CORAL);
+                s.dot(x + 3., y - 1., 1.1, ink);
+                for d in [-1., 1.] {
+                    s.stroke(
+                        (x - 6., y),
+                        (x - 11., y + 4. * d + 3. * (a * 3.).sin()),
+                        3.,
+                        GOLD,
+                    );
+                }
+            }
+            Look::Amber => {
+                s.ring(-34., 16., 16., GOLD);
+                let b = 3. * PI * part(0., 0.64) - PI * 1.25;
+                for d in [-1., 1.] {
+                    s.stroke(
+                        (-34., 16.),
+                        (-34. + 12. * d * b.sin(), 16. - 12. * d * b.cos()),
+                        3.4,
+                        if d > 0. { CORAL } else { MINT },
+                    );
+                }
+                s.dot(-34., 16., 2.5, CREAM);
+                s.shine(-14., -1., 7. * part(0.61, 0.2), GOLD);
+            }
+            Look::Aria => {
+                // A jellyfish pulses, with trailing streamers and bubbles.
+                let (x, y) = (-36. + 10. * a.sin(), 11. + 6. * (a * 2.).cos());
+                for i in -1..=1 {
+                    let dx = 6. * i as f32;
+                    s.stroke(
+                        (x + dx, y),
+                        (x + dx + 4. * (a * 2. + dx).sin(), y + 15.),
+                        2.,
+                        BLUE,
+                    );
+                }
+                s.dot(x, y, 9. + a.cos(), PINK);
+                s.shine(x - 3., y - 2., 4., CREAM);
+                s.ring(-13., 29. - 33. * u, 3., BLUE);
             }
             Look::Minto => {
                 let gap = 19. * (1. - part(0.05, 0.38)).powi(2);

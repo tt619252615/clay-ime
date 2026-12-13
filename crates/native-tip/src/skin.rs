@@ -194,6 +194,7 @@ pub enum Mood {
     Thinking,
     Success,
     SuccessWave,
+    Typing,
     Heart,
     Nap,
     // The three beats of a look's signature routine.
@@ -264,10 +265,9 @@ fn blend_pixel(a: &image::Rgba<u8>, b: &image::Rgba<u8>, mix: f32) -> ([u8; 3], 
 /// Something the user just did, as Taotao reacts to it. Never carries text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reaction {
-    /// A character joined the draft: she bobs along, leaning left and right
-    /// in turn as if typing with both hands.
+    /// A short tap, or the next beat in a typing run.
     Key,
-    /// Backspace: she leans back and blinks.
+    /// An isolated Backspace gets one brief blink.
     Erase,
     /// A candidate was picked: a small happy hop and a sparkle.
     Pick,
@@ -291,17 +291,13 @@ pub struct Sparkle {
     pub radius: f32,
     pub alpha: f32,
 }
-/// Recent reactions, each a short impulse response. Her pose is their sum, a
-/// pure function of time: a key typed mid-bounce adds to the motion instead
-/// of restarting it, so fast typing flows instead of snapping her back down.
+/// Repeated keys share one pose. Take the largest active tap, never the
+/// sum, so typing faster cannot amplify the displacement.
 #[derive(Clone, Debug, Default)]
 pub struct Motion {
     kicks: Vec<(Instant, Reaction, f32)>,
     side: f32,
-}
-/// Damped oscillation that starts at rest: no jump when it is added.
-fn ring(t: f32, hz: f32, decay: f32) -> f32 {
-    (t * std::f32::consts::TAU * hz).sin() * (-t / decay).exp()
+    keyboard: bool,
 }
 /// One smooth bump of length `seconds`.
 fn pulse(t: f32, seconds: f32) -> f32 {
@@ -311,25 +307,7 @@ fn pulse(t: f32, seconds: f32) -> f32 {
         0.0
     }
 }
-/// Ballistic hop height (0..1) of length `seconds`.
-fn hop_arc(t: f32, seconds: f32) -> f32 {
-    if (0.0..seconds).contains(&t) {
-        (t / seconds * std::f32::consts::PI).sin()
-    } else {
-        0.0
-    }
-}
-/// Vertical scale through a hop: stretched while moving fast, squashed on
-/// landing, settling back to 1.
-fn hop_squash(t: f32, seconds: f32, amount: f32) -> f32 {
-    if t < 0.0 {
-        1.0
-    } else if t < seconds {
-        1.0 + amount * 0.6 * (t / seconds * std::f32::consts::PI).cos().abs()
-    } else {
-        1.0 - amount * pulse(t - seconds, 0.2)
-    }
-}
+
 impl Motion {
     pub fn kick(&mut self, reaction: Reaction) {
         self.kick_at(reaction, Instant::now());
@@ -340,6 +318,18 @@ impl Motion {
         if self.kicks.len() >= 16 {
             self.kicks.remove(0);
         }
+        let previous = self
+            .kicks
+            .last()
+            .filter(|(_, r, _)| matches!(r, Reaction::Key | Reaction::Erase | Reaction::Pick));
+        self.keyboard = match reaction {
+            Reaction::Key | Reaction::Erase => previous.is_some_and(|(last, _, _)| {
+                at.saturating_duration_since(*last).as_millis()
+                    <= if self.keyboard { 800 } else { 450 }
+            }),
+            Reaction::Pick => self.typing_at(at),
+            _ => false,
+        };
         if reaction == Reaction::Key {
             self.side = if self.side > 0.0 { -1.0 } else { 1.0 };
         }
@@ -357,55 +347,50 @@ impl Motion {
     pub fn moving(&self) -> bool {
         self.live().next().is_some()
     }
-    /// Upward offset in DIPs (negative: a dip).
+    fn typing_at(&self, now: Instant) -> bool {
+        self.keyboard
+            && self
+                .kicks
+                .last()
+                .is_some_and(|(at, _, _)| now.saturating_duration_since(*at).as_millis() < 800)
+    }
+    pub fn typing(&self) -> bool {
+        self.typing_at(Instant::now())
+    }
+    // Animate just the two keys under her hands. Neighboring strokes on
+    // the same side can overlap without getting any brighter.
+    pub fn keys(&self) -> [f32; 2] {
+        let mut lights = [0.0f32; 2];
+        for (t, action, side) in self.live() {
+            if matches!(action, Reaction::Key | Reaction::Erase) {
+                let i = usize::from(side > 0.);
+                lights[i] = lights[i].max(pulse(t, 0.24));
+            }
+        }
+        lights
+    }
     pub fn lift(&self) -> f32 {
-        self.live()
-            .map(|(t, reaction, _)| match reaction {
-                Reaction::Key => -2.4 * ring(t, 5.0, 0.11),
-                Reaction::Erase => 1.2 * ring(t, 4.0, 0.12),
-                Reaction::Pick => 6.0 * hop_arc(t, PICK_HOP),
-                Reaction::Commit => 9.0 * hop_arc(t, COMMIT_HOP),
-                Reaction::Glance => 0.0,
-            })
-            .sum::<f32>()
-            .clamp(-3.5, 14.0)
+        let mut dip = 0.0f32;
+        let mut rise = 0.0f32;
+        for (t, reaction, _) in self.live() {
+            match reaction {
+                Reaction::Key => dip = dip.max(1.1 * pulse(t, 0.26)),
+                Reaction::Erase => rise = rise.max(0.9 * pulse(t, 0.3)),
+                Reaction::Pick => rise = rise.max(2.0 * pulse(t, PICK_HOP)),
+                Reaction::Commit => rise = rise.max(4.0 * pulse(t, COMMIT_HOP)),
+                Reaction::Glance => {}
+            }
+        }
+        rise - dip
     }
-    /// Lean as a shear: how far her top moves per unit of height (positive:
-    /// to the right).
     pub fn lean(&self) -> f32 {
-        self.live()
-            .map(|(t, reaction, side)| match reaction {
-                Reaction::Key => 0.035 * side * ring(t, 3.2, 0.16),
-                Reaction::Erase => 0.07 * pulse(t, 0.5),
-                Reaction::Glance => -0.08 * pulse(t, 0.9),
-                Reaction::Pick | Reaction::Commit => 0.0,
-            })
-            .sum::<f32>()
-            .clamp(-0.12, 0.12)
+        self.glance().map_or(0., |t| -0.033 * pulse(t, 1.))
     }
-    /// Vertical scale (squash and stretch).
-    pub fn squash(&self) -> f32 {
-        self.live()
-            .map(|(t, reaction, _)| match reaction {
-                Reaction::Pick => hop_squash(t, PICK_HOP, 0.06) - 1.0,
-                Reaction::Commit => hop_squash(t, COMMIT_HOP, 0.08) - 1.0,
-                Reaction::Key => -0.012 * ring(t, 5.0, 0.11),
-                _ => 0.0,
-            })
-            .sum::<f32>()
-            .clamp(-0.1, 0.1)
-            + 1.0
-    }
-    /// She winces (closed eyes) right after a Backspace.
     pub fn wincing(&self) -> bool {
-        self.live()
-            .any(|(t, reaction, _)| reaction == Reaction::Erase && t < 0.18)
-    }
-    /// A new keystroke immediately takes precedence over a pick or commit.
-    pub fn celebrating(&self) -> bool {
-        self.kicks.last().is_some_and(|(at, reaction, _)| {
-            matches!(reaction, Reaction::Pick | Reaction::Commit) && at.elapsed().as_millis() < 380
-        })
+        !self.typing()
+            && self.kicks.last().is_some_and(|(at, reaction, _)| {
+                *reaction == Reaction::Erase && at.elapsed().as_millis() < 115
+            })
     }
     /// Progress (0..1) of the latest glance, for desktop Taotao's badge ring.
     #[allow(dead_code)]
@@ -420,7 +405,12 @@ impl Motion {
         const SPOTS: [(f32, f32, f32); 3] =
             [(-11.0, -3.0, 6.5), (9.0, -17.0, 5.0), (-23.0, 11.0, 4.2)];
         let mut out = Vec::new();
-        for (t, reaction, _) in self.live() {
+        // One burst per selection, even if several picks arrive together.
+        if let Some((t, reaction, _)) = self
+            .live()
+            .filter(|(_, r, _)| matches!(r, Reaction::Pick | Reaction::Commit))
+            .last()
+        {
             let count = match reaction {
                 Reaction::Pick => 1,
                 Reaction::Commit => 3,
@@ -486,7 +476,7 @@ fn sprite_cell(mood: Mood) -> &'static OnceLock<Option<RgbaImage>> {
         Mood::Success => &SUCCESS,
         Mood::SuccessWave => &WAVE,
         Mood::Heart | Mood::Nap => &BLINK,
-        Mood::Intro | Mood::Action | Mood::Finale => &PEEK,
+        Mood::Typing | Mood::Intro | Mood::Action | Mood::Finale => &PEEK,
     }
 }
 fn sprite_bytes(mood: Mood) -> &'static [u8] {
@@ -497,7 +487,7 @@ fn sprite_bytes(mood: Mood) -> &'static [u8] {
         Mood::Success => include_bytes!("../../../assets/mascot/taotao-success-v1.png"),
         Mood::SuccessWave => include_bytes!("../../../assets/mascot/taotao-success-wave-v1.png"),
         Mood::Heart | Mood::Nap => sprite_bytes(Mood::Blink),
-        Mood::Intro | Mood::Action | Mood::Finale => sprite_bytes(Mood::Peek),
+        Mood::Typing | Mood::Intro | Mood::Action | Mood::Finale => sprite_bytes(Mood::Peek),
     }
 }
 fn decode_sprite(mood: Mood) -> Result<RgbaImage, image::ImageError> {
@@ -577,7 +567,9 @@ pub fn warm_sprites_in_background(look: Look) {
         .spawn(move || {
             let result = std::panic::catch_unwind(|| {
                 if look != Look::Classic {
-                    return look.load_sheet();
+                    let ok = look.load_sheet();
+                    look.load_keyboard();
+                    return ok;
                 }
                 for mood in [
                     Mood::Peek,
@@ -593,6 +585,7 @@ pub fn warm_sprites_in_background(look: Look) {
                         return false;
                     }
                 }
+                look.load_keyboard();
                 true
             });
             state.store(
@@ -736,6 +729,30 @@ impl Canvas {
                 let color = [0, 1, 2].map(|k| (p[k] / p[3]).round().clamp(0.0, 255.0) as u8);
                 self.over(start + x + 1, y, color, p[3] * alpha);
             }
+        }
+    }
+    /// A tiny pair of highlights across the keycaps, below the hands.
+    pub fn key_lights(
+        &mut self,
+        left: f32,
+        bottom: f32,
+        width: f32,
+        lights: [f32; 2],
+        color: [u8; 3],
+    ) {
+        for (fraction, intensity) in [0.38, 0.62].into_iter().zip(lights) {
+            if intensity <= 0. {
+                continue;
+            }
+            let x = left + fraction * width;
+            let y = bottom - width * 0.072;
+            let r = width * 0.034;
+            self.round(
+                [x - r, y - r * 0.70, x + r, y + r * 0.70],
+                0.4 * r,
+                color,
+                0.83 * intensity,
+            );
         }
     }
     /// A circle outline of stroke `width` (desktop Taotao's badge).
@@ -1950,18 +1967,19 @@ impl Skin {
             if self.sprites.len() >= 10 {
                 self.sprites.clear();
             }
-            let width = if self.look == Look::Classic {
-                self.geom.sprite_w
-            } else {
-                // Square costume tiles include the headwear and hands.
-                (self.geom.sprite_w as f32 * SPRITE_ASPECT).round() as u32
-            };
-            let frame_mood = if self.look != Look::Classic
+            let keys = self.prefs.animations
                 && self.mood == Mood::Peek
-                && self.prefs.animations
-                && self.motion.celebrating()
-            {
-                Mood::Heart
+                && !self.mode_hint
+                && self.selection.is_none()
+                && self.motion.typing()
+                && self.look.ready(Mood::Typing).is_some();
+            let width = match (self.look, keys) {
+                (Look::Classic, false) => self.geom.sprite_w,
+                (Look::Classic, true) => (self.geom.sprite_w as f32 * 0.84).round() as u32,
+                _ => (self.geom.sprite_w as f32 * SPRITE_ASPECT).round() as u32,
+            };
+            let frame_mood = if keys {
+                Mood::Typing
             } else if self.mood == Mood::Peek
                 && self.prefs.animations
                 && (((elapsed % 4.2) > 3.80 && (elapsed % 4.2) < 3.94) || self.motion.wincing())
@@ -1989,14 +2007,21 @@ impl Skin {
                     0.0
                 };
                 let [_, card_top, card_right, _] = self.geom.card;
-                let left = (card_right - image.width() as f32 - p(10.0)).round();
+                let inset = if keys && self.look == Look::Classic {
+                    (self.geom.sprite_w - image.width()) as f32 * 0.5
+                } else {
+                    0.
+                };
+                let left = (card_right - image.width() as f32 - p(10.0) - inset).round();
                 let rest = card_top + image.height() as f32 * SPRITE_REST;
                 // Never above the window: her head would be cut off.
                 let bottom = if self.look.portrait() {
                     card_top
+                } else if keys {
+                    // Keep her hands at their normal height when the keyboard appears.
+                    rest.max(image.height() as f32)
                 } else {
-                    (rest + bob - p(self.motion.lift()))
-                        .max(image.height() as f32 * self.motion.squash())
+                    (rest + bob - p(self.motion.lift())).max(image.height() as f32)
                 };
                 let wave = has_wave.then(|| {
                     &self
@@ -2011,11 +2036,14 @@ impl Skin {
                     wave.map(|wave| (wave, wave_mix(elapsed))),
                     left,
                     bottom,
-                    self.motion.squash(),
+                    1.,
                     self.motion.lean(),
                     false,
                     1.0,
                 );
+                if keys {
+                    canvas.key_lights(left, bottom, width as f32, self.motion.keys(), c.accent);
+                }
                 // Sparkles by her head, on the side facing the candidates.
                 let head_x = left + image.width() as f32 * 0.22;
                 let head_y = bottom - image.height() as f32 * 0.78;
@@ -2332,7 +2360,13 @@ mod tests {
             let hits = |s: &Skin| (0..size.0).map(|x| s.hit_test(x, y)).collect::<Vec<_>>();
             let expected = hits(&strip);
             let mut pixels = strip.paint(&mut Mono).pixels;
-            for theme in [Theme::Paper, Theme::Ink] {
+            strip.set_look(Look::Aria);
+            for theme in [
+                Theme::Paper,
+                Theme::Ink,
+                Theme::Character { dark: false },
+                Theme::Character { dark: true },
+            ] {
                 strip.theme = theme;
                 assert_eq!(strip.layout(&mut Mono, 1920), size);
                 assert_eq!(hits(&strip), expected);
@@ -2571,7 +2605,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_typed_mid_bounce_adds_to_the_motion_without_a_jump() {
+    fn a_key_typed_mid_tap_keeps_the_face_stable() {
         let now = Instant::now();
         let mut motion = Motion::default();
         motion.kick_at(Reaction::Key, now - std::time::Duration::from_millis(40));
@@ -2580,8 +2614,59 @@ mod tests {
         let after = (motion.lift(), motion.lean());
         assert!((before.0 - after.0).abs() < 0.2, "{before:?} {after:?}");
         assert!((before.1 - after.1).abs() < 0.01, "{before:?} {after:?}");
-        // Consecutive keys lean to alternate sides.
+        // Keyboard lights alternate without shearing the face.
         assert_eq!(motion.kicks[0].2, -motion.kicks[1].2);
+    }
+    #[test]
+    fn rapid_input_holds_one_pose_and_never_stacks_displacements() {
+        use std::time::Duration;
+        let mut motion = Motion::default();
+        let now = Instant::now();
+        for i in (1..=40).rev() {
+            let event = if i % 5 == 0 {
+                Reaction::Erase
+            } else {
+                Reaction::Key
+            };
+            motion.kick_at(event, now - Duration::from_millis(i * 10));
+        }
+        assert!(motion.typing_at(now));
+        assert!(!motion.typing_at(now + Duration::from_millis(801)));
+        assert!(!motion.wincing());
+        assert_eq!(motion.lean(), 0.);
+        assert!((-1.1..=0.9).contains(&motion.lift()));
+        assert!(motion.keys().iter().all(|v| (0.0..=1.).contains(v)));
+        for _ in 0..6 {
+            motion.kick(Reaction::Pick);
+        }
+        assert!(motion.sparkles().len() <= 1);
+        motion.kick(Reaction::Commit);
+        assert!(!motion.typing());
+    }
+    #[test]
+    fn keyboard_is_unique_per_look_and_does_not_move_the_candidates() {
+        let mut frames = std::collections::HashSet::new();
+        let mut strip = preview_skin("candidate", 1.5);
+        strip.prefs.animations = true;
+        for (look, key, _) in LOOKS {
+            assert!(look.load_keyboard(), "{key}");
+            let keyboard = look.ready(Mood::Typing).unwrap();
+            assert_eq!(keyboard.dimensions(), (240, 240));
+            assert!(frames.insert(keyboard.as_raw()), "{key}");
+            let opaque = keyboard.pixels().filter(|p| p[3] > 128).count();
+            assert!((12000..55000).contains(&opaque), "{key}");
+            strip.set_look(look);
+            strip.motion = Motion::default();
+            let size = strip.layout(&mut Mono, 1920);
+            strip.react(Reaction::Key);
+            strip.react(Reaction::Key);
+            assert_eq!(strip.layout(&mut Mono, 1920), size);
+            strip.paint(&mut Mono);
+            assert!(
+                strip.sprites.iter().any(|(m, _, _)| *m == Mood::Typing),
+                "{key}"
+            );
+        }
     }
     #[test]
     fn a_pick_hops_up_and_settles_back() {
@@ -2590,7 +2675,7 @@ mod tests {
             Reaction::Pick,
             Instant::now() - std::time::Duration::from_millis(180),
         );
-        assert!(motion.lift() > 4.0, "{}", motion.lift());
+        assert!((1.5..=2.).contains(&motion.lift()));
         assert!(motion.moving());
         let mut motion = Motion::default();
         motion.kick_at(
@@ -2598,7 +2683,7 @@ mod tests {
             Instant::now() - std::time::Duration::from_secs(2),
         );
         assert_eq!(motion.lift(), 0.0);
-        assert_eq!(motion.squash(), 1.0);
+        assert_eq!(motion.lean(), 0.0);
         assert!(!motion.moving());
         assert!(motion.sparkles().is_empty());
     }

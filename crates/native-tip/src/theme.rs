@@ -102,12 +102,12 @@ mod tests {
         let keys = [
             "classic", "cat", "star", "peach", "dj", "cake", "panda", "gpt", "grok", "gemini",
             "deepseek", "qwen", "claude", "mint", "nova", "lyra", "tide", "kite", "maple", "minto",
-            "matsuri", "helios", "flurry", "rosin", "lumen", "noir",
+            "matsuri", "helios", "flurry", "rosin", "lumen", "noir", "celadon", "amber", "aria",
         ];
         assert_eq!(LOOKS.map(|(_, key, _)| key), keys);
         for (index, (look, _, _)) in LOOKS.iter().enumerate() {
             assert_eq!(*look as usize, index + 1);
-            assert_eq!(look.portrait(), matches!(index + 1, 14..=19 | 21..=26));
+            assert_eq!(look.portrait(), matches!(index + 1, 14..=19 | 21..=29));
         }
     }
     #[test]

@@ -455,6 +455,7 @@ impl CandidateUi {
                 .set_activity(Activity::Idle, output.then_some(Nudge::Commit));
         }
         self.content.visible = false;
+        self.content.skin.motion = skin::Motion::default();
         self.content.pressed = None;
         self.content.skin.hovered = None;
         self.content.skin.selection = None;

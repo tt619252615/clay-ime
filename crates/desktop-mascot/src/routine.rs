@@ -198,6 +198,27 @@ pub(super) fn routine(look: Look) -> Routine {
             [M::Success, M::Finale],
             (15, 22),
         ),
+        Look::Celadon => cue(
+            "墨鲤游扇",
+            [1.51, 3.42, 5.42],
+            [(Intro, "蘸点墨"), (Sway, "鱼游啦")],
+            [M::Intro, M::Finale],
+            (20, 29),
+        ),
+        Look::Amber => cue(
+            "寻宝奇旅",
+            [1.38, 2.86, 4.53],
+            [(Action, "看罗盘"), (Stars, "发现啦")],
+            [M::Action, M::Intro],
+            (16, 23),
+        ),
+        Look::Aria => cue(
+            "浮海轻歌",
+            [0.94, 3.21, 4.97],
+            [(Hum, "听我唱"), (Bubbles, "咕噜噜")],
+            [M::Heart, M::Finale],
+            (15, 25),
+        ),
         Look::Minto => cue(
             "拼好伙伴",
             [1.74, 2.64, 4.16],
@@ -299,6 +320,9 @@ pub(super) fn movement(look: Look, u: f32) -> (f32, f32, f32) {
         ),
         Look::Maple => (0., -3. * pulse(0.45, 0.92), 0.06 * pulse(0.38, 0.9)),
         Look::Minto => (3. * wave(2.5), 4.5 * pulse(0.37, 0.55), -0.05 * wave(2.5)),
+        Look::Celadon => (-3.2 * wave(1.), 2.2 * wave(2.), -0.04 * pulse(0.28, 0.72)),
+        Look::Amber => (3.6 * wave(1.6), 5.8 * pulse(0.55, 0.81), 0.036 * wave(2.)),
+        Look::Aria => (3.2 * wave(2.5), 2.6 * wave(3.), 0.032 * wave(2.5)),
         Look::Matsuri => (
             -3.5 * pulse(0.2, 0.56),
             5.4 * pulse(0.50, 0.79),

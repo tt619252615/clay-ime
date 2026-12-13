@@ -31,6 +31,9 @@ pub(super) fn palette(look: Look, dark: bool) -> &'static Palette {
         Look::Rosin => &const { colors(0xa02553, 0xff92bb, 0xf34085) },
         Look::Lumen => &const { colors(0x006454, 0x80e7c7, 0x12b48f) },
         Look::Noir => &const { colors(0x6035a8, 0xd0a5ff, 0x9d4cff) },
+        Look::Celadon => &const { colors(0x236558, 0x93e2ce, 0x68c8b8) },
+        Look::Amber => &const { colors(0x914813, 0xffbe65, 0xed8e18) },
+        Look::Aria => &const { colors(0x08647a, 0x82e5f0, 0x46d6f0) },
     };
     &pair[dark as usize]
 }

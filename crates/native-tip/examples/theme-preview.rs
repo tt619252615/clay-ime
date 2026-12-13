@@ -29,10 +29,7 @@ fn place(sheet: &mut RgbaImage, canvas: Canvas, x: i64, bottom: i64) {
 }
 
 fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()> {
-    use image::{
-        codecs::gif::{GifEncoder, Repeat},
-        Delay, Frame,
-    };
+    use image::{Delay, Frame};
     use std::time::{Duration, Instant};
 
     let story = !cast.is_empty();
@@ -61,6 +58,9 @@ fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()>
                 assert!(gestures::load(look));
             }
             pet.set_look(look);
+            if look as u32 >= Look::Matsuri as u32 {
+                pet.theme = Theme::Character { dark };
+            }
         }
         if dark {
             overlay(
@@ -114,6 +114,11 @@ fn animate(path: &str, cast: &[Look], reactions: bool) -> image::ImageResult<()>
             Delay::from_numer_denom_ms(delay as u32, 1),
         ));
     }
+    write_gif(path, frames)
+}
+
+fn write_gif(path: &str, frames: Vec<image::Frame>) -> image::ImageResult<()> {
+    use image::codecs::gif::{GifEncoder, Repeat};
     let mut gif =
         GifEncoder::new_with_speed(std::io::BufWriter::new(std::fs::File::create(path)?), 10);
     gif.set_repeat(Repeat::Infinite)?;
@@ -211,8 +216,17 @@ fn pairs(path: &str) -> image::ImageResult<()> {
 }
 
 // Each cell uses the same packed sprites and menu labels as the app.
-fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> image::ImageResult<()> {
-    let (columns, header) = if portraits { (3, 240) } else { (4, 0) };
+enum Gallery {
+    Expressions,
+    Portraits,
+    Desk,
+}
+fn expressions(path: &str, cast: &[(Look, &str, &str)], group: Gallery) -> image::ImageResult<()> {
+    let (columns, header) = match group {
+        Gallery::Expressions => (4, 0),
+        Gallery::Portraits => (3, 240),
+        Gallery::Desk => (if cast.len() == 9 { 3 } else { 4 }, 0),
+    };
     let height = header + 220;
     let mut sheet = RgbaImage::from_pixel(
         420 * columns as u32,
@@ -224,13 +238,19 @@ fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> imag
         let dark = (col + row) % 2 == 1;
         let theme = if dark { Theme::Ink } else { Theme::Paper };
         let mut card = RgbaImage::from_pixel(420, height, if dark { INK_BG } else { PAPER_BG });
-        if portraits {
+        if matches!(group, Gallery::Portraits) {
             assert!(look.load_sheet());
             let frame = look.ready(Mood::Peek).unwrap();
             let portrait =
                 image::imageops::resize(frame, 232, 232, image::imageops::FilterType::Lanczos3);
             overlay(&mut card, &portrait, 94, 8);
         }
+        let desk = matches!(group, Gallery::Desk);
+        let theme = if matches!(group, Gallery::Expressions) {
+            theme
+        } else {
+            Theme::Character { dark }
+        };
         let mut caption = Canvas::new(420, 220);
         Gdi.draw(
             &mut caption,
@@ -246,11 +266,17 @@ fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> imag
         assert!(gestures::load(look));
         let mut slot = 0;
         for (action, name) in pet.tricks() {
-            let Antic::Gesture(g) = action else {
-                continue;
+            let frame = match action {
+                Antic::Type if desk => {
+                    assert!(look.load_keyboard());
+                    look.ready(Mood::Typing).unwrap()
+                }
+                Antic::Gesture(g) if desk == matches!(g, Gesture::Break | Gesture::Encourage) => {
+                    gestures::ready(look, g).unwrap()
+                }
+                _ => continue,
             };
             let x = 140 * slot;
-            let frame = gestures::ready(look, g).unwrap();
             let tile =
                 image::imageops::resize(frame, 128, 128, image::imageops::FilterType::Lanczos3);
             overlay(&mut card, &tile, i64::from(x) + 6, i64::from(header) + 44);
@@ -281,7 +307,7 @@ fn expressions(path: &str, cast: &[(Look, &str, &str)], portraits: bool) -> imag
 fn linked(path: &str) -> image::ImageResult<()> {
     const W: u32 = 652;
     const H: u32 = 222;
-    let mut sheet = RgbaImage::new(2 * W, 3 * H);
+    let mut sheet = RgbaImage::new(2 * W, 5 * H);
     for (i, look) in [
         Look::Matsuri,
         Look::Flurry,
@@ -289,6 +315,10 @@ fn linked(path: &str) -> image::ImageResult<()> {
         Look::Helios,
         Look::Lumen,
         Look::Rosin,
+        Look::Amber,
+        Look::Celadon,
+        Look::Gpt,
+        Look::Aria,
     ]
     .into_iter()
     .enumerate()
@@ -329,15 +359,113 @@ fn linked(path: &str) -> image::ImageResult<()> {
     sheet.save(path)
 }
 
+// A scripted draft, never a real user's keys or input. Exercise both
+// renderers together, including the pause after a pick and a correction.
+fn typing(path: &str) -> image::ImageResult<()> {
+    use image::{Delay, Frame};
+    use protocol::{Activity, Nudge};
+    use skin::Reaction;
+    use std::time::{Duration, Instant};
+    let mut backdrop = RgbaImage::from_pixel(816, 560, PAPER_BG);
+    overlay(
+        &mut backdrop,
+        &RgbaImage::from_pixel(816, 280, INK_BG),
+        0,
+        280,
+    );
+    let mut actors = [Look::Gpt, Look::Aria].map(|look| {
+        assert!(look.load_sheet() && look.load_keyboard());
+        let theme = Theme::Character {
+            dark: look == Look::Aria,
+        };
+        let mut strip = skin::preview_skin("candidate", 1.25);
+        strip.set_look(look);
+        strip.theme = theme;
+        strip.prefs.animations = true;
+        let mut pet = pet::preview_pet("typing", 1.5);
+        pet.set_look(look);
+        pet.theme = theme;
+        (strip, pet)
+    });
+    let mut frames = Vec::new();
+    let start = Instant::now();
+    for i in 0..64 {
+        std::thread::sleep(Duration::from_millis(i * 70).saturating_sub(start.elapsed()));
+        let mut frame = backdrop.clone();
+        let update = match i {
+            0 => Some("n"),
+            5 => Some("ni"),
+            8 => Some("ni h"),
+            11 => Some("ni he"),
+            15 => Some("ni h"),
+            18 => Some("ni ha"),
+            21 => Some("ni hao"),
+            26 => Some("你好"),
+            30 => Some("你好m"),
+            33 => Some("你好ma"),
+            39 => Some("你好吗"),
+            _ => None,
+        };
+        for (row, (strip, pet)) in actors.iter_mut().enumerate() {
+            if let Some(text) = update {
+                let action =
+                    skin::reaction_for(if i == 0 { "" } else { &strip.text }, text).unwrap();
+                strip.react(action);
+                pet.nudge(match action {
+                    Reaction::Erase => Nudge::Erase,
+                    Reaction::Pick => Nudge::Pick,
+                    _ => Nudge::Key,
+                });
+                strip.text = text.into();
+                strip.raw_preview = text.replace(' ', "");
+                strip.candidates = match text {
+                    "n" => vec!["你", "那", "能", "呢", "年"],
+                    "ni" => vec!["你", "尼", "呢", "泥", "拟"],
+                    "ni he" => vec!["你和", "拟合", "你喝", "你", "呢"],
+                    "你好" | "你好吗" => vec![],
+                    "你好m" | "你好ma" => vec!["吗", "嘛", "妈", "马", "码"],
+                    _ => vec!["你好", "拟好", "你", "妮", "尼"],
+                }
+                .into_iter()
+                .map(String::from)
+                .collect();
+                strip.has_next_page = !strip.candidates.is_empty();
+                strip.layout(&mut Gdi, 485);
+            }
+            if i == 53 {
+                pet.set_activity(Activity::Idle);
+                pet.nudge(Nudge::Commit);
+            }
+            pet.tick();
+            let floor = row as i64 * 280 + 258;
+            if i < 53 {
+                place(&mut frame, strip.paint(&mut Gdi), 21, floor);
+            }
+            place(&mut frame, pet.paint(&mut Gdi), 506, floor);
+        }
+        frames.push(Frame::from_parts(
+            frame,
+            0,
+            0,
+            Delay::from_numer_denom_ms(70, 1),
+        ));
+    }
+    write_gif(path, frames)
+}
+
 fn main() -> image::ImageResult<()> {
     let path = std::env::args().nth(1).expect("output PNG or GIF path");
     if let Some(group) = std::env::args().nth(2) {
         let group = match group.as_str() {
             "linked" => return linked(&path),
-            "expressions" => return expressions(&path, &LOOKS[..20], false),
-            "story-cast" => return expressions(&path, &LOOKS[20..], true),
+            "typing" => return typing(&path),
+            "expressions" => return expressions(&path, &LOOKS[..20], Gallery::Expressions),
+            "story-cast" => return expressions(&path, &LOOKS[20..], Gallery::Portraits),
+            "desk" => return expressions(&path, &LOOKS[20..], Gallery::Desk),
+            "desk-classics" => return expressions(&path, &LOOKS[..20], Gallery::Desk),
+            "voyage" => return animate(&path, &[Look::Celadon,Look::Amber,Look::Aria], false),
             "stories" => {
-                let cast: Vec<_> = LOOKS[20..].iter().map(|entry| entry.0).collect();
+                let cast: Vec<_> = LOOKS[20..26].iter().map(|entry| entry.0).collect();
                 return animate(&path, &cast, false);
             }
             "show" => return animate(&path, &[Look::Nova, Look::Tide, Look::Minto], false),
@@ -384,7 +512,7 @@ fn main() -> image::ImageResult<()> {
             "costumes" => &LOOKS[1..7],
             "ai" => &LOOKS[7..13],
             "cast" => &LOOKS[13..19],
-            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast or stories"),
+            _ => panic!("specify costumes, ai, cast, pairs, chibi, portraits, wardrobe, show, expressions, reactions, story-cast, stories, voyage, linked, desk, desk-classics or typing"),
         };
         return gallery(&path, group);
     }
