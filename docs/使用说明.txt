@@ -8,7 +8,7 @@
 3. 草稿里要写英文：短按 Shift，直接打英文（写进同一个草稿）；再短按 Shift 回到中文。
    例：wo ming tian yong 空格 → Shift → Python → Shift → xie dai ma 空格 → Ctrl + Enter。
 4. 不想选词：一口气打 womingtiansandiankaihui，直接 Ctrl + Enter → "I have a meeting at 3 tomorrow." 上屏。
-5. 没有草稿时短按 Shift 或 Ctrl + Space 切中英文；英文模式原样输入，不调用模型。
+5. 切到陶陶输入法时总是中文，标点是 ，。？！。没有草稿时短按 Shift 或 Ctrl + Space 切中英文；英文模式原样输入，不调用模型。
 6. 不再需要 F8：草稿就是默认的中文输入。
 7. 普通 Enter 永远不触发翻译。翻译中按 Esc 停止并保留草稿，再按 Esc 取消。
    切换窗口或点到别处时，没上屏的草稿按原样保留，不会丢。
