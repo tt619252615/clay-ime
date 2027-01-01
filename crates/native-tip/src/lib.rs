@@ -268,6 +268,22 @@ impl State {
     fn draft(&self) -> String {
         format!("{}{}", self.sentence, self.preedit)
     }
+    /// Every activation starts in Chinese, the mode users type in most. A newly
+    /// opened app, a switch back from another keyboard or input method and a hot
+    /// update all activate the TIP, and the keyboard compartments then hold what
+    /// the app, Windows or the previous input method left there (often closed or
+    /// alphanumeric). That is not a choice made in Clay, so it is not adopted;
+    /// the next synchronize_input_mode publishes Chinese instead.
+    fn start_in_chinese(&mut self) {
+        self.normal_mode = NormalMode::Chinese;
+        self.mode = Mode::Chinese;
+        self.pending_mode_hint = None;
+        self.published_mode = None;
+        if let Some(subscription) = &self.mode_subscription {
+            let _ = subscription.take_change();
+        }
+        self.ui.set_input_mode(InputMode::Chinese);
+    }
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.worker.cancel();
@@ -591,6 +607,17 @@ fn synchronize_input_mode(state: &Rc<RefCell<State>>) {
             }
         };
         if let Some((context, target)) = transition {
+            // Set by Windows, the app or the taskbar indicator, not by Shift,
+            // Ctrl+Space or the mascot badge; logged to tell what switches
+            // Clay to English.
+            diagnostics::event(
+                "input_mode_external",
+                if target == NormalMode::English {
+                    "english"
+                } else {
+                    "chinese"
+                },
+            );
             let _ = switch_normal_mode(state, &context, target);
         }
     }
@@ -1563,7 +1590,13 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
                 None
             }
         };
-        let initial_mode = input_mode::read_normal_mode(&manager).ok().flatten();
+        // Logged only: Clay starts in Chinese whatever the compartments hold.
+        let left_mode = match input_mode::read_normal_mode(&manager) {
+            Ok(Some(input_mode::NormalInputMode::Chinese)) => "chinese",
+            Ok(Some(input_mode::NormalInputMode::English)) => "english",
+            Ok(None) => "empty",
+            Err(_) => "unreadable",
+        };
         let preserved_normal = match unsafe {
             keys.PreserveKey(
                 tid,
@@ -1591,17 +1624,9 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
         s.client_id = tid;
         s.active = true;
         s.mode_subscription = mode_subscription;
-        s.published_mode = None;
         s.preserved_normal = preserved_normal;
-        if let Some(initial) = initial_mode {
-            s.normal_mode = match initial {
-                input_mode::NormalInputMode::Chinese => NormalMode::Chinese,
-                input_mode::NormalInputMode::English => NormalMode::English,
-            };
-            s.mode = s.normal_mode.mode();
-            let mode = s.mode.ui();
-            s.ui.set_input_mode(mode);
-        }
+        s.start_in_chinese();
+        diagnostics::event("input_mode_start", &format!("chinese left={left_mode}"));
         s.display_atom = unsafe { display_attributes::register_atom() }.ok();
         match Engine::load() {
             Ok(engine) => {
@@ -1635,6 +1660,10 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
         let mode = s.mode.ui();
         s.ui.set_input_mode(mode);
         s.ui.pet_activate();
+        drop(s);
+        // Publish Chinese now, so the app and the taskbar indicator do not keep
+        // showing the old state until the first timer tick.
+        synchronize_input_mode(&self.state);
         Ok(())
     }
 }
@@ -2536,6 +2565,23 @@ mod english_mode_tests {
         state.clear();
         assert_eq!(state.mode, Mode::English);
         state.normal_mode = NormalMode::Chinese;
+        state.clear();
+        assert_eq!(state.mode, Mode::Chinese);
+    }
+    #[test]
+    fn activation_starts_in_chinese_after_english() {
+        // A reactivated TIP (rollback after a failed hot update, or TSF reusing
+        // the object) also starts in Chinese and republishes it.
+        let mut state = State::new();
+        state.normal_mode = NormalMode::English;
+        state.mode = Mode::English;
+        state.pending_mode_hint = Some(NormalMode::English);
+        state.published_mode = Some(input_mode::NormalInputMode::English);
+        state.start_in_chinese();
+        assert_eq!(state.normal_mode, NormalMode::Chinese);
+        assert_eq!(state.mode, Mode::Chinese);
+        assert_eq!(state.pending_mode_hint, None);
+        assert_eq!(state.published_mode, None);
         state.clear();
         assert_eq!(state.mode, Mode::Chinese);
     }
