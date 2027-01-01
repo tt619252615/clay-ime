@@ -5,6 +5,7 @@
 1. 按 Win + Space，选择“Clay · 本地中英输入法”。
 2. 中文输入就是草稿：空格/数字选词先进草稿（带下划线），可以分几段接着打。
    Enter：草稿原样上屏。Ctrl + Enter：整个草稿译成英文，只有英文上屏。
+   Ctrl + Shift + Enter：整个草稿译成日文，只有日文上屏。
 3. 草稿里要写英文：短按 Shift，直接打英文（写进同一个草稿）；再短按 Shift 回到中文。
    例：wo ming tian yong 空格 → Shift → Python → Shift → xie dai ma 空格 → Ctrl + Enter。
 4. 不想选词：一口气打 womingtiansandiankaihui，直接 Ctrl + Enter → "I have a meeting at 3 tomorrow." 上屏。

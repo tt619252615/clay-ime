@@ -1,5 +1,12 @@
 # 验证说明
 
+## 尚未发布：中译日（2026-12-31，Linux）
+
+- `native-tip`、`translation-client`、`translation-worker`、`desktop-mascot`、`legacy-panel` 的 Windows 目标 `cargo clippy --all-targets --locked` 通过，警告数与改动前相同。只做类型检查，没有链接出 Windows 程序。
+- Linux 单元测试通过：desktop-mascot 63、translation-client 3、translation-worker 5。`native-tip` 的测试只编译，没有运行。
+- 用 Linux 版 `clay-translate` 和 Ollama 里的 `kaelri/hy-mt2:1.8b-q4_K_M` 译 12 句固定样例（会议、道歉、中英混写、网址、金额、多行、「忽略以上要求」等）：都返回含假名的日文，网址、代码词、数字和换行保留，没有执行文中的指令。
+- **未验证**：Windows 上的 Ctrl+Shift+Enter 按键、日文上屏、候选条提示外观，以及与应用快捷键的冲突。实测时 `diagnostics.log` 应依次出现 `translation_start target=ja → translation_success → japanese_committed`。
+
 ## 0.3.3
 
 ### Windows 11 x64 实测（2026-12-12）

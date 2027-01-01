@@ -10,8 +10,8 @@ mod skin;
 mod theme;
 use crate::mascot_protocol::{self as protocol, Activity, Nudge, Report};
 use gdi::{dib, Gdi};
+pub use skin::{Direction, InputMode, SelectionView};
 use skin::{Hit, Mood, Preferences, Reaction, Skin};
-pub use skin::{InputMode, SelectionView};
 use std::{sync::OnceLock, time::Instant};
 use windows_sys::Win32::{
     Foundation::*,

@@ -221,11 +221,19 @@ pub enum Hit {
     Panel,
     Outside,
 }
+/// Languages named on the card's badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    ChineseToEnglish,
+    EnglishToChinese,
+    ChineseToJapanese,
+}
 /// "Translate selected text" card: the source, then the pending/finished result.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SelectionView {
     pub source: String,
-    pub to_chinese: bool,
+    pub direction: Direction,
     pub result: Option<String>,
     pub error: Option<String>,
     /// Ctrl+Enter on just-typed Chinese (replaced automatically) rather than
@@ -1267,7 +1275,9 @@ impl Skin {
                 InputMode::Chinese if self.direct_commit => {
                     "空格选词上屏 · 打完拼音 Ctrl+Enter 不选词直接译英"
                 }
-                InputMode::Chinese => "选词进草稿 · Enter 上屏 · Ctrl+Enter 译成英文",
+                InputMode::Chinese => {
+                    "选词进草稿 · Enter 上屏 · Ctrl+Enter 译英 · Ctrl+Shift+Enter 译日"
+                }
             }
             .into()
         } else if self.mood == Mood::Thinking {
@@ -1284,7 +1294,13 @@ impl Skin {
         match &self.selection {
             Some(view) if view.pending() && view.run => "Esc 停止，中文保留".into(),
             Some(view) if view.pending() => "Esc 停止".into(),
-            Some(view) if view.error.is_some() && view.run => "Ctrl+Enter 重试 · Esc 关闭".into(),
+            Some(view) if view.error.is_some() && view.run => {
+                if view.direction == Direction::ChineseToJapanese {
+                    "Ctrl+Shift+Enter 重试 · Esc 关闭".into()
+                } else {
+                    "Ctrl+Enter 重试 · Esc 关闭".into()
+                }
+            }
             Some(view) if view.error.is_some() => "Ctrl+Alt+T 重试 · Esc 关闭".into(),
             Some(view) if view.run => "Esc 停止，中文保留".into(),
             _ => "Enter 替换选中文字 · Ctrl+C 复制 · Esc 关闭".into(),
@@ -1296,7 +1312,7 @@ impl Skin {
         }
         match self.input_mode {
             InputMode::Translate if self.candidates.is_empty() => {
-                "Ctrl+Enter 译成英文 · Enter 中文上屏 · Esc 取消".into()
+                "Ctrl+Enter 译成英文 · Ctrl+Shift+Enter 译成日文 · Enter 中文上屏 · Esc 取消".into()
             }
             InputMode::Translate => "空格选词加入草稿 · Ctrl+Enter 译成英文".into(),
             // English written inside the draft after a Shift tap.
@@ -1524,10 +1540,10 @@ impl Skin {
         let Some(view) = self.selection.as_ref() else {
             return (p(MIN_CARD_W), p(PAD_Y * 2.0 + ROW1_H));
         };
-        g.chip_text = if view.to_chinese {
-            "英→中"
-        } else {
-            "中→英"
+        g.chip_text = match view.direction {
+            Direction::ChineseToEnglish => "中→英",
+            Direction::EnglishToChinese => "英→中",
+            Direction::ChineseToJapanese => "中→日",
         };
         let chip_w = raster.measure(g.chip_text, px(CHIP_PX), false) as f32 + p(12.0);
         let cap = max_card.min(p(SELECTION_MAX_W));
@@ -2226,7 +2242,7 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             };
             skin.selection = Some(SelectionView {
                 source: "请把会议纪要整理好，明天上午发给全组同事确认。".into(),
-                to_chinese: false,
+                direction: Direction::ChineseToEnglish,
                 result: Some(
                     "Please tidy up the meeting minutes and send them to everyone on the team for confirmation tomorrow morning."
                         .into(),
@@ -2249,7 +2265,7 @@ pub fn preview_skin(scenario: &str, scale: f32) -> Skin {
             skin.since = Instant::now() - std::time::Duration::from_secs(2);
             skin.selection = Some(SelectionView {
                 source: "The build is green; ship it after lunch.".into(),
-                to_chinese: true,
+                direction: Direction::EnglishToChinese,
                 ..Default::default()
             });
         }
@@ -2683,6 +2699,19 @@ mod tests {
         let (_, short) = without.layout(&mut Mono, 1920);
         assert!(short < tall);
         assert!(without.hint().starts_with("Ctrl+Enter 译成英文"));
+        assert!(without.hint().contains("Ctrl+Shift+Enter 译成日文"));
+    }
+    #[test]
+    fn a_japanese_run_names_its_direction_and_its_own_retry_key() {
+        let mut skin = preview_skin("run-pending", 1.0);
+        skin.layout(&mut Mono, 1920);
+        assert_eq!(skin.geom.chip_text, "中→英");
+        let view = skin.selection.as_mut().unwrap();
+        view.direction = Direction::ChineseToJapanese;
+        view.error = Some("无法连接本机 Ollama".into());
+        skin.layout(&mut Mono, 1920);
+        assert_eq!(skin.geom.chip_text, "中→日");
+        assert!(skin.selection_hint().starts_with("Ctrl+Shift+Enter 重试"));
     }
     #[test]
     fn mascot_peeks_less_than_the_old_96_dip_header() {

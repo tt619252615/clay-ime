@@ -35,12 +35,14 @@ pub enum Target {
     #[default]
     English,
     Chinese,
+    Japanese,
 }
 impl Target {
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::Chinese => "zh",
+            Self::Japanese => "ja",
         }
     }
 }
@@ -277,6 +279,9 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&request_bytes(8, "你好", Target::default()).unwrap()).unwrap();
         assert_eq!(value["target"], "en");
+        let value: serde_json::Value =
+            serde_json::from_slice(&request_bytes(9, "你好", Target::Japanese).unwrap()).unwrap();
+        assert_eq!(value["target"], "ja");
     }
     #[test]
     fn protocol_requires_matching_id_and_nonempty_translation() {
