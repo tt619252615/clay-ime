@@ -65,8 +65,10 @@ simplifier:
 punctuator:
   import_preset: default
 
+# No import_preset: the default bindings page with , and . while candidates
+# show, so nihao. turned the page instead of committing 你好。. Clay never
+# sends Ctrl/Alt chords to Rime, so - and = are the only bindings it needs.
 key_binder:
-  import_preset: default
   bindings:
     - { when: has_menu, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
