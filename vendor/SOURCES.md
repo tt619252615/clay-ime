@@ -71,7 +71,9 @@ It uses the unmodified Luna dictionary, Rime essay vocabulary, and OpenCC t2s;
 the default mode is **simplified Chinese**, with **5 candidates per page**.
 It deliberately removes stroke reverse-lookup and optional grammar/plugin
 dependencies, retains full-pinyin spelling corrections and abbreviation rules,
-and names its schema `clay_pinyin`. `default.custom.yaml` selects this schema
+and names its schema `clay_pinyin`. It pages candidates with `-` and `=` only,
+without importing the default key bindings, so `.` after pinyin types 。
+instead of turning the page. `default.custom.yaml` selects this schema
 and disables shift-only ASCII mode switching. Neither file overwrites the
 original `luna_pinyin.schema.yaml` or `default.yaml`.
 

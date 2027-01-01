@@ -79,7 +79,7 @@ fn main() {
                 3 => ui.show("我稍后发给你", &[], "正在本机翻译 · Esc 取消"),
                 4 => ui.show_selection(candidate_ui::SelectionView {
                     source: "Ship it after lunch.".into(),
-                    to_chinese: true,
+                    direction: candidate_ui::Direction::EnglishToChinese,
                     result: Some("午饭后发布。".into()),
                     error: None,
                     run: false,

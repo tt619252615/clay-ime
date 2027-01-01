@@ -13,6 +13,7 @@ mod translation;
 use rime_bridge::Engine;
 
 use candidate_ui::{CandidateUi, InputMode, UiAction};
+use clay_translation_client::Target;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -199,13 +200,18 @@ struct State {
     published_mode: Option<input_mode::NormalInputMode>,
     normal_shortcut_latched: bool,
     preserved_normal: bool,
-    /// Ctrl+Alt+T "translate selected text" card, independent of composition.
+    /// Ctrl+Alt+T "translate selected text" card (Ctrl+Alt+Shift+T: Japanese),
+    /// independent of composition.
     selection: Option<selection::SelectionJob>,
     /// Chinese committed contiguously since the last Enter / caret move / mode
     /// switch; Ctrl+Enter translates it. Survives `clear()` between commits.
     recent: Option<selection::RecentRun>,
     /// Ctrl+Enter while composing: translate the run once the commit lands.
     translate_after_commit: bool,
+    /// Language of the translation last asked for: Ctrl+Enter English,
+    /// Ctrl+Shift+Enter Japanese. Set by the key, read when the job starts
+    /// and when its result is output.
+    target: Target,
     /// Raw-letter commits (Enter, mode switch) end the run.
     commit_ends_run: bool,
     /// settings.json "translate_typed" (default false): Ctrl+Enter also
@@ -214,7 +220,7 @@ struct State {
     /// settings.json "commit_on_select" (default false): Chinese input is a
     /// draft. Space/digit selections accumulate in it, a Shift tap switches the
     /// draft between Chinese and English without ending it, Enter outputs it
-    /// and Ctrl+Enter outputs its English translation.
+    /// and Ctrl+Enter outputs its English translation (Ctrl+Shift+Enter: Japanese).
     /// true: every selection is output at once, like most IMEs; only the pinyin
     /// being typed is a draft, and Shift outputs it before switching.
     commit_on_select: bool,
@@ -256,6 +262,7 @@ impl State {
             selection: None,
             recent: None,
             translate_after_commit: false,
+            target: Target::English,
             commit_ends_run: false,
             translate_typed: candidate_ui::settings()
                 .and_then(|s| s["translate_typed"].as_bool())
@@ -267,6 +274,22 @@ impl State {
     }
     fn draft(&self) -> String {
         format!("{}{}", self.sentence, self.preedit)
+    }
+    /// Every activation starts in Chinese, the mode users type in most. A newly
+    /// opened app, a switch back from another keyboard or input method and a hot
+    /// update all activate the TIP, and the keyboard compartments then hold what
+    /// the app, Windows or the previous input method left there (often closed or
+    /// alphanumeric). That is not a choice made in Clay, so it is not adopted;
+    /// the next synchronize_input_mode publishes Chinese instead.
+    fn start_in_chinese(&mut self) {
+        self.normal_mode = NormalMode::Chinese;
+        self.mode = Mode::Chinese;
+        self.pending_mode_hint = None;
+        self.published_mode = None;
+        if let Some(subscription) = &self.mode_subscription {
+            let _ = subscription.take_change();
+        }
+        self.ui.set_input_mode(InputMode::Chinese);
     }
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -501,7 +524,7 @@ unsafe extern "system" fn timer_proc(
                     Ok(_) => {
                         diagnostics::event("translation_empty", "");
                         s.busy = false;
-                        s.status = "模型未返回英文；可重试或 Esc 取消".into();
+                        s.status = "模型未返回译文；可重试或 Esc 取消".into();
                         s.render();
                         None
                     }
@@ -509,7 +532,8 @@ unsafe extern "system" fn timer_proc(
                         // Error strings are fixed messages from this project, never draft text.
                         diagnostics::event("translation_failed", &error);
                         s.busy = false;
-                        s.status = format!("{} · Ctrl+Enter 重试", error);
+                        s.status =
+                            format!("{error} · {} 重试", translation::draft_shortcut(s.target));
                         s.render();
                         None
                     }
@@ -591,6 +615,17 @@ fn synchronize_input_mode(state: &Rc<RefCell<State>>) {
             }
         };
         if let Some((context, target)) = transition {
+            // Set by Windows, the app or the taskbar indicator, not by Shift,
+            // Ctrl+Space or the mascot badge; logged to tell what switches
+            // Clay to English.
+            diagnostics::event(
+                "input_mode_external",
+                if target == NormalMode::English {
+                    "english"
+                } else {
+                    "chinese"
+                },
+            );
             let _ = switch_normal_mode(state, &context, target);
         }
     }
@@ -727,7 +762,7 @@ fn capture_key(
         return true;
     }
     // Translate selected text works in every mode, but not mid-composition.
-    if !win && !has_draft && !busy && selection::is_shortcut(key, ctrl, alt, shift) {
+    if !win && !has_draft && !busy && selection::is_shortcut(key, ctrl, alt) {
         return true;
     }
     if mode == Mode::English {
@@ -1288,11 +1323,16 @@ impl EditSession_Impl {
                 }
                 // Do not hold a RefCell borrow while TSF calls termination sinks.
                 composition.EndComposition(ec)?;
+                let target = self
+                    .state
+                    .try_borrow()
+                    .map(|s| s.target)
+                    .unwrap_or_default();
                 diagnostics::event(
-                    if self.kind == EditKind::Finish {
-                        "english_committed"
-                    } else {
-                        "chinese_committed"
+                    match (self.kind, target) {
+                        (EditKind::Finish, Target::Japanese) => "japanese_committed",
+                        (EditKind::Finish, _) => "english_committed",
+                        _ => "chinese_committed",
                     },
                     "",
                 );
@@ -1311,7 +1351,10 @@ impl EditSession_Impl {
                 if self.kind == EditKind::Finish {
                     if let Ok(mut s) = self.state.try_borrow_mut() {
                         if s.composition.is_none() && s.draft().is_empty() {
-                            s.ui.flash_success("英文已上屏");
+                            s.ui.flash_success(&format!(
+                                "{}已上屏",
+                                translation::language_name(target)
+                            ));
                         }
                     }
                 }
@@ -1326,11 +1369,18 @@ impl EditSession_Impl {
                         return Ok(());
                     }
                     let sentence = s.sentence.clone();
-                    match s.worker.start(self.generation, sentence) {
+                    let target = s.target;
+                    match s.worker.start(self.generation, sentence, target) {
                         Ok(()) => {
-                            diagnostics::event("translation_start", "");
+                            diagnostics::event(
+                                "translation_start",
+                                &format!("target={}", target.code()),
+                            );
                             s.busy = true;
-                            s.status = "正在本机翻译 · Esc 停止".into();
+                            s.status = format!(
+                                "正在本机翻译成{} · Esc 停止",
+                                translation::language_name(target)
+                            );
                         }
                         Err(error) => {
                             diagnostics::event("translation_start_failed", &error);
@@ -1563,7 +1613,13 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
                 None
             }
         };
-        let initial_mode = input_mode::read_normal_mode(&manager).ok().flatten();
+        // Logged only: Clay starts in Chinese whatever the compartments hold.
+        let left_mode = match input_mode::read_normal_mode(&manager) {
+            Ok(Some(input_mode::NormalInputMode::Chinese)) => "chinese",
+            Ok(Some(input_mode::NormalInputMode::English)) => "english",
+            Ok(None) => "empty",
+            Err(_) => "unreadable",
+        };
         let preserved_normal = match unsafe {
             keys.PreserveKey(
                 tid,
@@ -1591,17 +1647,9 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
         s.client_id = tid;
         s.active = true;
         s.mode_subscription = mode_subscription;
-        s.published_mode = None;
         s.preserved_normal = preserved_normal;
-        if let Some(initial) = initial_mode {
-            s.normal_mode = match initial {
-                input_mode::NormalInputMode::Chinese => NormalMode::Chinese,
-                input_mode::NormalInputMode::English => NormalMode::English,
-            };
-            s.mode = s.normal_mode.mode();
-            let mode = s.mode.ui();
-            s.ui.set_input_mode(mode);
-        }
+        s.start_in_chinese();
+        diagnostics::event("input_mode_start", &format!("chinese left={left_mode}"));
         s.display_atom = unsafe { display_attributes::register_atom() }.ok();
         match Engine::load() {
             Ok(engine) => {
@@ -1635,6 +1683,10 @@ impl ITfTextInputProcessorEx_Impl for ClayTip_Impl {
         let mode = s.mode.ui();
         s.ui.set_input_mode(mode);
         s.ui.pet_activate();
+        drop(s);
+        // Publish Chinese now, so the app and the taskbar indicator do not keep
+        // showing the old state until the first timer tick.
+        synchronize_input_mode(&self.state);
         Ok(())
     }
 }
@@ -1905,7 +1957,6 @@ fn can_eat(state: &Rc<RefCell<State>>, context: &Ref<'_, ITfContext>, key: usize
         key,
         ctrl,
         alt,
-        shift,
         win_held(),
     ) {
         return true;
@@ -1972,14 +2023,14 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 return Ok(true.into());
             }
             Some(selection::SelectionKey::Retry) => {
-                selection::start(&self.state, &ctx)?;
+                selection::start(&self.state, &ctx, shift)?;
                 return Ok(true.into());
             }
             _ => (),
         }
-        if selection::is_shortcut(w.0, ctrl, alt, shift) && !win_held() {
+        if selection::is_shortcut(w.0, ctrl, alt) && !win_held() {
             if (l.0 as usize) & (1 << 30) == 0 {
-                selection::start(&self.state, &ctx)?;
+                selection::start(&self.state, &ctx, shift)?;
             }
             return Ok(true.into());
         }
@@ -2010,7 +2061,10 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                     s.worker.cancel();
                     s.generation = s.generation.wrapping_add(1);
                     s.busy = false;
-                    s.status = "已停止翻译 · Ctrl+Enter 重试 · Enter 中文上屏 · Esc 取消".into();
+                    s.status = format!(
+                        "已停止翻译 · {} 重试 · Enter 中文上屏 · Esc 取消",
+                        translation::draft_shortcut(s.target)
+                    );
                     s.render();
                     diagnostics::event("translation_stopped", "");
                     return Ok(true.into());
@@ -2070,6 +2124,7 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                     && s.recent.is_some()
                 {
                     // Ctrl+Enter right after typing Chinese: translate the run.
+                    s.target = translation::draft_target(shift);
                     drop(s);
                     selection::translate_recent(&self.state, &ctx)?;
                     return Ok(true.into());
@@ -2078,11 +2133,14 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 return Ok(false.into());
             }
             let translate = ctrl;
+            if translate {
+                s.target = translation::draft_target(shift);
+            }
             if translate && s.mode == Mode::Chinese && s.commit_on_select && s.translate_typed {
                 // Plain Chinese mode: commit what is composed as Chinese, then
                 // translate the whole run it ends (Chinese typed just before it
-                // included) and replace it with English. No draft mode needed,
-                // and the Chinese stays in the document until the English is in.
+                // included) and replace it with the translation. No draft mode
+                // needed, and the Chinese stays in the document until then.
                 if !confirm_all_candidates(&mut s) {
                     s.render();
                     return Ok(true.into());
@@ -2091,7 +2149,7 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
             } else if translate {
                 // Ctrl+Enter translates the whole draft. In normal Chinese mode this
                 // is a one-shot translation of the pinyin being composed; the
-                // normal mode is restored after the English is committed.
+                // normal mode is restored after the translation is committed.
                 s.mode = Mode::Translate;
                 if !confirm_all_candidates(&mut s) {
                     s.render();
@@ -2540,6 +2598,23 @@ mod english_mode_tests {
         assert_eq!(state.mode, Mode::Chinese);
     }
     #[test]
+    fn activation_starts_in_chinese_after_english() {
+        // A reactivated TIP (rollback after a failed hot update, or TSF reusing
+        // the object) also starts in Chinese and republishes it.
+        let mut state = State::new();
+        state.normal_mode = NormalMode::English;
+        state.mode = Mode::English;
+        state.pending_mode_hint = Some(NormalMode::English);
+        state.published_mode = Some(input_mode::NormalInputMode::English);
+        state.start_in_chinese();
+        assert_eq!(state.normal_mode, NormalMode::Chinese);
+        assert_eq!(state.mode, Mode::Chinese);
+        assert_eq!(state.pending_mode_hint, None);
+        assert_eq!(state.published_mode, None);
+        state.clear();
+        assert_eq!(state.mode, Mode::Chinese);
+    }
+    #[test]
     fn shift_and_ctrl_space_normal_switches_do_not_start_translation() {
         assert!(normal_toggle_shortcut(32, true, false, false, false));
         assert!(!normal_toggle_shortcut(32, true, false, true, false));
@@ -2684,10 +2759,34 @@ mod interaction_tests {
         assert_eq!(confirms_as(Mode::Translate, false), EditKind::CommitChinese);
     }
     #[test]
+    fn shift_picks_japanese_and_nothing_else_about_ctrl_enter_changes() {
+        assert_eq!(State::new().target, Target::English);
+        assert_eq!(translation::draft_target(false), Target::English);
+        assert_eq!(translation::draft_target(true), Target::Japanese);
+        for target in [Target::English, Target::Japanese] {
+            let shift = translation::draft_shortcut(target).contains("Shift");
+            assert_eq!(translation::draft_target(shift), target);
+        }
+        // Taken with a draft only; otherwise Ctrl+Shift+Enter is the app's.
+        for mode in [Mode::Chinese, Mode::English, Mode::Translate] {
+            assert!(captured(mode, true, 13, true, true), "{mode:?}");
+            assert!(!captured(mode, false, 13, true, true), "{mode:?}");
+        }
+        // Shift+Enter without Ctrl never asks for a translation.
+        assert_eq!(confirms_as(Mode::Chinese, false), EditKind::CommitChinese);
+    }
+    #[test]
     fn translate_selection_shortcut_works_in_every_mode_but_not_mid_composition() {
         for mode in [Mode::Chinese, Mode::English, Mode::Translate] {
             assert!(capture_key(
                 mode, true, false, false, 0x54, true, true, false, false
+            ));
+            // With Shift (Japanese) too, under the same conditions.
+            assert!(capture_key(
+                mode, true, false, false, 0x54, true, true, true, false
+            ));
+            assert!(!capture_key(
+                mode, true, false, true, 0x54, true, true, true, false
             ));
             // Even without a pinyin engine (English-only fallback).
             assert!(capture_key(

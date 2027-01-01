@@ -1,3 +1,4 @@
+use clay_translation_client::Target;
 use std::{
     path::PathBuf,
     sync::mpsc,
@@ -12,6 +13,40 @@ use windows_sys::Win32::System::LibraryLoader::{
 const WARM_INTERVAL: Duration = Duration::from_secs(240);
 /// Someone who translated this recently is likely to translate the next draft.
 const RECENT_USE: Duration = Duration::from_secs(15 * 60);
+
+/// Language a draft (or just-typed Chinese) is translated into: Ctrl+Enter
+/// English, Ctrl+Shift+Enter Japanese.
+pub fn draft_target(shift: bool) -> Target {
+    if shift {
+        Target::Japanese
+    } else {
+        Target::English
+    }
+}
+/// The key that asks for `target` again, shown in retry hints.
+pub fn draft_shortcut(target: Target) -> &'static str {
+    if target == Target::Japanese {
+        "Ctrl+Shift+Enter"
+    } else {
+        "Ctrl+Enter"
+    }
+}
+/// Same for selected text: Ctrl+Alt+T goes between Chinese and English, adding
+/// Shift asks for Japanese.
+pub fn selection_shortcut(target: Target) -> &'static str {
+    if target == Target::Japanese {
+        "Ctrl+Alt+Shift+T"
+    } else {
+        "Ctrl+Alt+T"
+    }
+}
+pub fn language_name(target: Target) -> &'static str {
+    match target {
+        Target::English => "英文",
+        Target::Chinese => "中文",
+        Target::Japanese => "日文",
+    }
+}
 
 pub struct TranslationWorker {
     pending: Option<(u64, clay_translation_client::TranslationJob)>,
@@ -46,24 +81,10 @@ impl TranslationWorker {
             self.warm_up();
         }
     }
-    pub fn start(&mut self, generation: u64, text: String) -> Result<(), String> {
-        self.start_to(generation, text, false)
-    }
-    /// `to_chinese`: selected English -> Chinese; otherwise Chinese -> English.
-    pub fn start_to(
-        &mut self,
-        generation: u64,
-        text: String,
-        to_chinese: bool,
-    ) -> Result<(), String> {
+    pub fn start(&mut self, generation: u64, text: String, target: Target) -> Result<(), String> {
         let worker = Self::worker_path()?;
         self.warmed = Some(Instant::now());
         self.used = self.warmed;
-        let target = if to_chinese {
-            clay_translation_client::Target::Chinese
-        } else {
-            clay_translation_client::Target::English
-        };
         self.pending = Some((
             generation,
             clay_translation_client::start_to(worker, generation, text, target),
