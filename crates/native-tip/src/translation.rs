@@ -31,6 +31,15 @@ pub fn draft_shortcut(target: Target) -> &'static str {
         "Ctrl+Enter"
     }
 }
+/// Same for selected text: Ctrl+Alt+T goes between Chinese and English, adding
+/// Shift asks for Japanese.
+pub fn selection_shortcut(target: Target) -> &'static str {
+    if target == Target::Japanese {
+        "Ctrl+Alt+Shift+T"
+    } else {
+        "Ctrl+Alt+T"
+    }
+}
 pub fn language_name(target: Target) -> &'static str {
     match target {
         Target::English => "英文",

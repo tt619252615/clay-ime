@@ -228,6 +228,12 @@ pub enum Direction {
     ChineseToEnglish,
     EnglishToChinese,
     ChineseToJapanese,
+    EnglishToJapanese,
+}
+impl Direction {
+    fn to_japanese(self) -> bool {
+        matches!(self, Self::ChineseToJapanese | Self::EnglishToJapanese)
+    }
 }
 /// "Translate selected text" card: the source, then the pending/finished result.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1271,7 +1277,7 @@ impl Skin {
         } else if self.mode_hint {
             match self.input_mode {
                 InputMode::Translate => "空格选词留在草稿 · Ctrl+Enter 翻译",
-                InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译",
+                InputMode::English => "Shift 切回中文 · 选中文字 Ctrl+Alt+T 翻译，加 Shift 译日",
                 InputMode::Chinese if self.direct_commit => {
                     "空格选词上屏 · 打完拼音 Ctrl+Enter 不选词直接译英"
                 }
@@ -1295,13 +1301,19 @@ impl Skin {
             Some(view) if view.pending() && view.run => "Esc 停止，中文保留".into(),
             Some(view) if view.pending() => "Esc 停止".into(),
             Some(view) if view.error.is_some() && view.run => {
-                if view.direction == Direction::ChineseToJapanese {
+                if view.direction.to_japanese() {
                     "Ctrl+Shift+Enter 重试 · Esc 关闭".into()
                 } else {
                     "Ctrl+Enter 重试 · Esc 关闭".into()
                 }
             }
-            Some(view) if view.error.is_some() => "Ctrl+Alt+T 重试 · Esc 关闭".into(),
+            Some(view) if view.error.is_some() => {
+                if view.direction.to_japanese() {
+                    "Ctrl+Alt+Shift+T 重试 · Esc 关闭".into()
+                } else {
+                    "Ctrl+Alt+T 重试 · Esc 关闭".into()
+                }
+            }
             Some(view) if view.run => "Esc 停止，中文保留".into(),
             _ => "Enter 替换选中文字 · Ctrl+C 复制 · Esc 关闭".into(),
         }
@@ -1544,6 +1556,7 @@ impl Skin {
             Direction::ChineseToEnglish => "中→英",
             Direction::EnglishToChinese => "英→中",
             Direction::ChineseToJapanese => "中→日",
+            Direction::EnglishToJapanese => "英→日",
         };
         let chip_w = raster.measure(g.chip_text, px(CHIP_PX), false) as f32 + p(12.0);
         let cap = max_card.min(p(SELECTION_MAX_W));
@@ -2712,6 +2725,20 @@ mod tests {
         skin.layout(&mut Mono, 1920);
         assert_eq!(skin.geom.chip_text, "中→日");
         assert!(skin.selection_hint().starts_with("Ctrl+Shift+Enter 重试"));
+    }
+    #[test]
+    fn a_japanese_selection_names_its_direction_and_its_own_retry_key() {
+        let mut skin = preview_skin("selection-error", 1.0);
+        assert!(skin.selection_hint().starts_with("Ctrl+Alt+T 重试"));
+        for (direction, chip) in [
+            (Direction::ChineseToJapanese, "中→日"),
+            (Direction::EnglishToJapanese, "英→日"),
+        ] {
+            skin.selection.as_mut().unwrap().direction = direction;
+            skin.layout(&mut Mono, 1920);
+            assert_eq!(skin.geom.chip_text, chip);
+            assert!(skin.selection_hint().starts_with("Ctrl+Alt+Shift+T 重试"));
+        }
     }
     #[test]
     fn mascot_peeks_less_than_the_old_96_dip_header() {

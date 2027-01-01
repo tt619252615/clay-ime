@@ -6,7 +6,8 @@
 
 **中译日**
 - 有草稿时按 Ctrl+Shift+Enter，整句译成日文上屏。Ctrl+Enter 仍然译成英文。沿用现有的 `kaelri/hy-mt2:1.8b-q4_K_M`，不用下载新模型。以前 Ctrl+Shift+Enter 与 Ctrl+Enter 一样译成英文。
-- 开启 `translate_typed` 时，Ctrl+Shift+Enter 也能把刚上屏的中文替换为日文。选中翻译（Ctrl+Alt+T）仍是中英互译。
+- 开启 `translate_typed` 时，Ctrl+Shift+Enter 也能把刚上屏的中文替换为日文。
+- 选中文字按 Ctrl+Alt+Shift+T 译成日文，中文和英文都可以。Ctrl+Alt+T 仍是中英互译。
 - 只改输入法 DLL 和翻译程序，可以热更新。尚未在 Windows 真实应用里确认，见[已知问题](KNOWN-ISSUES.md)。
 
 **默认中文和中文标点**

@@ -200,7 +200,8 @@ struct State {
     published_mode: Option<input_mode::NormalInputMode>,
     normal_shortcut_latched: bool,
     preserved_normal: bool,
-    /// Ctrl+Alt+T "translate selected text" card, independent of composition.
+    /// Ctrl+Alt+T "translate selected text" card (Ctrl+Alt+Shift+T: Japanese),
+    /// independent of composition.
     selection: Option<selection::SelectionJob>,
     /// Chinese committed contiguously since the last Enter / caret move / mode
     /// switch; Ctrl+Enter translates it. Survives `clear()` between commits.
@@ -761,7 +762,7 @@ fn capture_key(
         return true;
     }
     // Translate selected text works in every mode, but not mid-composition.
-    if !win && !has_draft && !busy && selection::is_shortcut(key, ctrl, alt, shift) {
+    if !win && !has_draft && !busy && selection::is_shortcut(key, ctrl, alt) {
         return true;
     }
     if mode == Mode::English {
@@ -2022,14 +2023,14 @@ impl ITfKeyEventSink_Impl for ClayTip_Impl {
                 return Ok(true.into());
             }
             Some(selection::SelectionKey::Retry) => {
-                selection::start(&self.state, &ctx)?;
+                selection::start(&self.state, &ctx, shift)?;
                 return Ok(true.into());
             }
             _ => (),
         }
-        if selection::is_shortcut(w.0, ctrl, alt, shift) && !win_held() {
+        if selection::is_shortcut(w.0, ctrl, alt) && !win_held() {
             if (l.0 as usize) & (1 << 30) == 0 {
-                selection::start(&self.state, &ctx)?;
+                selection::start(&self.state, &ctx, shift)?;
             }
             return Ok(true.into());
         }
@@ -2779,6 +2780,13 @@ mod interaction_tests {
         for mode in [Mode::Chinese, Mode::English, Mode::Translate] {
             assert!(capture_key(
                 mode, true, false, false, 0x54, true, true, false, false
+            ));
+            // With Shift (Japanese) too, under the same conditions.
+            assert!(capture_key(
+                mode, true, false, false, 0x54, true, true, true, false
+            ));
+            assert!(!capture_key(
+                mode, true, false, true, 0x54, true, true, true, false
             ));
             // Even without a pinyin engine (English-only fallback).
             assert!(capture_key(

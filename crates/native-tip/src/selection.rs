@@ -8,7 +8,8 @@
 //!   movement, a mode switch or focus change.
 //! * Selection (Ctrl+Alt+T): select text, read the result in the card, then
 //!   Enter (or a click) replaces the selection, Ctrl+C copies it, Esc closes.
-//!   Chinese goes to English and English to Chinese.
+//!   Chinese goes to English and English to Chinese; Ctrl+Alt+Shift+T goes to
+//!   Japanese from either.
 //!
 //! The Chinese stays in the document until the translation replaces it in one
 //! edit, and nothing is replaced if that text changed in the meantime.
@@ -27,7 +28,7 @@ pub(super) struct RecentRun {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobKind {
-    /// Ctrl+Alt+T: show the result, replace only when the user accepts.
+    /// Ctrl+Alt+(Shift+)T: show the result, replace only when the user accepts.
     Selection,
     /// Ctrl+(Shift+)Enter on the typed run: replace as soon as the result arrives.
     Run,
@@ -58,6 +59,9 @@ impl SelectionJob {
             direction: match self.target {
                 Target::English => Direction::ChineseToEnglish,
                 Target::Chinese => Direction::EnglishToChinese,
+                Target::Japanese if translate_to_chinese(&self.source) => {
+                    Direction::EnglishToJapanese
+                }
                 Target::Japanese => Direction::ChineseToJapanese,
             },
             result: self.result.clone(),
@@ -73,8 +77,9 @@ impl SelectionJob {
     }
 }
 
-pub(super) fn is_shortcut(key: usize, ctrl: bool, alt: bool, shift: bool) -> bool {
-    key == 0x54 && ctrl && alt && !shift
+/// Ctrl+Alt+T, or Ctrl+Alt+Shift+T for Japanese (see `selection_target`).
+pub(super) fn is_shortcut(key: usize, ctrl: bool, alt: bool) -> bool {
+    key == 0x54 && ctrl && alt
 }
 
 /// What a key does while the selection card is open.
@@ -101,7 +106,7 @@ pub(super) fn key_action(
         27 => SelectionKey::Close,
         13 if ready && !ctrl && !alt && !shift => SelectionKey::Accept,
         0x43 if ready && ctrl && !alt && !shift => SelectionKey::Copy,
-        _ if is_shortcut(key, ctrl, alt, shift) => SelectionKey::Retry,
+        _ if is_shortcut(key, ctrl, alt) => SelectionKey::Retry,
         _ => SelectionKey::Dismiss,
     }
 }
@@ -179,6 +184,16 @@ fn translate_to_chinese(text: &str) -> bool {
     let letters = text.chars().filter(char::is_ascii_alphabetic).count();
     cjk < letters.div_ceil(5).max(1)
 }
+/// Without Shift the language follows the text; with Shift it is Japanese.
+fn selection_target(source: &str, to_japanese: bool) -> Target {
+    if to_japanese {
+        Target::Japanese
+    } else if translate_to_chinese(source) {
+        Target::Chinese
+    } else {
+        Target::English
+    }
+}
 /// Text as sent to the model, plus the document's own line-break style so an
 /// accepted multi-line translation is written back the way the editor expects.
 fn normalise(raw: &str) -> (String, &'static str) {
@@ -212,8 +227,13 @@ fn locked() -> windows::core::Error {
     windows::core::Error::from_hresult(TF_E_LOCKED)
 }
 
-/// Ctrl+Alt+T: read the current selection in an edit session, then translate.
-pub(super) fn start(state: &Rc<RefCell<State>>, context: &ITfContext) -> Result<()> {
+/// Ctrl+Alt+(Shift+)T: read the current selection in an edit session, then
+/// translate it.
+pub(super) fn start(
+    state: &Rc<RefCell<State>>,
+    context: &ITfContext,
+    to_japanese: bool,
+) -> Result<()> {
     {
         let mut s = state.try_borrow_mut().map_err(|_| locked())?;
         s.worker.cancel();
@@ -222,7 +242,7 @@ pub(super) fn start(state: &Rc<RefCell<State>>, context: &ITfContext) -> Result<
         // Translation is about to be requested: load the model meanwhile.
         s.worker.warm_up();
     }
-    request(state, context, Step::Read)
+    request(state, context, Step::Read { to_japanese })
 }
 pub(super) fn close(state: &Rc<RefCell<State>>) {
     if let Ok(mut s) = state.try_borrow_mut() {
@@ -503,7 +523,7 @@ pub(super) fn on_result(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
-    Read,
+    Read { to_japanese: bool },
     Run,
     Replace,
 }
@@ -521,7 +541,7 @@ fn request(state: &Rc<RefCell<State>>, context: &ITfContext, step: Step) -> Resu
     }
     .into();
     let flags = match step {
-        Step::Read | Step::Run => TF_ES_ASYNCDONTCARE | TF_ES_READ,
+        Step::Read { .. } | Step::Run => TF_ES_ASYNCDONTCARE | TF_ES_READ,
         Step::Replace => TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
     };
     match unsafe { context.RequestEditSession(tid, &session, flags) } {
@@ -569,7 +589,7 @@ impl ITfEditSession_Impl for SelectionSession_Impl {
         }
         unsafe {
             match self.step {
-                Step::Read => self.read(ec),
+                Step::Read { to_japanese } => self.read(ec, to_japanese),
                 Step::Run => begin_run(&self.state, &self.context, ec),
                 Step::Replace => self.replace(ec),
             }
@@ -596,7 +616,7 @@ unsafe fn range_text(range: &ITfRange, ec: u32) -> Result<String> {
     ))
 }
 impl SelectionSession_Impl {
-    unsafe fn read(&self, ec: u32) -> Result<()> {
+    unsafe fn read(&self, ec: u32, to_japanese: bool) -> Result<()> {
         let Some(range) = current_selection(&self.context, ec)? else {
             return self.nothing_selected();
         };
@@ -622,11 +642,7 @@ impl SelectionSession_Impl {
             return self.nothing_selected();
         }
         let anchor = text_rect(&self.context, ec, &range);
-        let target = if translate_to_chinese(&source) {
-            Target::Chinese
-        } else {
-            Target::English
-        };
+        let target = selection_target(&source, to_japanese);
         let mut s = self.state.try_borrow_mut().map_err(|_| locked())?;
         match anchor {
             Some(rect) => s.ui.set_anchor(rect.left, rect.top, rect.bottom),
@@ -655,7 +671,10 @@ impl SelectionSession_Impl {
     }
     fn nothing_selected(&self) -> Result<()> {
         if let Ok(mut s) = self.state.try_borrow_mut() {
-            s.ui.flash_error("先选中要翻译的文字", "选中后按 Ctrl+Alt+T · 中英自动互译");
+            s.ui.flash_error(
+                "先选中要翻译的文字",
+                "选中后按 Ctrl+Alt+T 中英互译 · 加 Shift 译成日文",
+            );
         }
         Ok(())
     }
@@ -713,7 +732,10 @@ impl SelectionSession_Impl {
                         translation::draft_shortcut(target)
                     )
                 } else {
-                    "选中的文字已变化，未替换；请重新选中后 Ctrl+Alt+T".into()
+                    format!(
+                        "选中的文字已变化，未替换；请重新选中后 {}",
+                        translation::selection_shortcut(target)
+                    )
                 });
             }
             render(&mut s);
@@ -802,10 +824,19 @@ mod tests {
     use super::*;
     #[test]
     fn shortcut_is_ctrl_alt_t_only() {
-        assert!(is_shortcut(0x54, true, true, false));
-        assert!(!is_shortcut(0x54, true, false, false));
-        assert!(!is_shortcut(0x54, true, true, true));
-        assert!(!is_shortcut(0x45, true, true, false));
+        assert!(is_shortcut(0x54, true, true));
+        assert!(!is_shortcut(0x54, true, false));
+        assert!(!is_shortcut(0x54, false, true));
+        assert!(!is_shortcut(0x45, true, true));
+    }
+    #[test]
+    fn shift_sends_any_selection_to_japanese_and_nothing_else_does() {
+        for source in ["请把会议纪要发给我", "Ship it after lunch."] {
+            assert_eq!(selection_target(source, true), Target::Japanese);
+            assert_ne!(selection_target(source, false), Target::Japanese);
+        }
+        assert_eq!(selection_target("明天见", false), Target::English);
+        assert_eq!(selection_target("See you", false), Target::Chinese);
     }
     #[test]
     fn card_keys_accept_copy_close_and_let_typing_through() {
@@ -815,6 +846,8 @@ mod tests {
         assert_eq!(key_action(true, 27, false, false, false), Close);
         assert_eq!(key_action(false, 27, false, false, false), Close);
         assert_eq!(key_action(true, 0x54, true, true, false), Retry);
+        // With Shift: the same selection again, into Japanese.
+        assert_eq!(key_action(true, 0x54, true, true, true), Retry);
         // Nothing to accept yet: Enter belongs to the application again.
         assert_eq!(key_action(false, 13, false, false, false), Dismiss);
         assert_eq!(key_action(false, 0x43, true, false, false), Dismiss);
